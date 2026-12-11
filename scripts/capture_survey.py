@@ -48,6 +48,9 @@ def arm_snapshot(robot):
         "tcp_speed_mm_s": float(s.actual_TCP_CmpSpeed[0]),
         "motion_done": int(s.motion_done),
         "error": [int(s.main_code), int(s.sub_code)],
+        # controller clock of the packet: if it stops, the stream is stale
+        "robot_time_ms": ((int(s.hour) * 60 + int(s.minute)) * 60 + int(s.second)) * 1000
+        + int(s.millisecond),
     }
 
 
@@ -89,6 +92,7 @@ def main():
             cam.read()
         fps = SETTLE_FRAMES / (time.monotonic() - t0)
 
+        before = None
         if robot is not None:
             before = arm_snapshot(robot)
             if before["error"] != [0, 0]:
