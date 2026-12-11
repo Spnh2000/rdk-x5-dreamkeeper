@@ -3,9 +3,10 @@
 Date: 2026-12-11. Board: RDK X5 (8x Cortex-A55, 4 GB), RDK OS 3.5.0, ROS 2
 Humble with TogetheROS. Model: sorter_v3 (see [sorter-v1-model.md](sorter-v1-model.md)).
 
-The pipeline finds the sorting objects, tracks them, and decides which one to
-pick next and where to grasp it. **It does not move the arm**: the sorter node
-has no arm connection, and only logs and publishes what it would do.
+The pipeline finds the sorting objects, tracks them, places them on the table
+in the arm's base frame (mm), and decides which one to pick next and where to
+grasp it. **It does not move the arm**: `fr5_state` only reads the arm's
+state, and the sorter only logs and publishes what it would do.
 
 ## Nodes and topics
 
@@ -17,8 +18,8 @@ imx708_cam ──/image_raw (1920x1080 NV12)
                                      /perception/detections <── segmenter_decode
                                                 │               (CPU process, browser view :8080)
                                                 v
-                                             sorter ──> /sorter/objects (10 Hz)
-                                                    └─> /sorter/status  (2 Hz, JSON)
+         fr5_state ──/fr5/state (20 Hz)──>  sorter ──> /sorter/objects (10 Hz)
+         (read only)                               └─> /sorter/status  (2 Hz, JSON)
 ```
 
 | node | file | does |
@@ -26,7 +27,8 @@ imx708_cam ──/image_raw (1920x1080 NV12)
 | `imx708_cam` | `ros/imx708_cam_node.py` | V4L2 capture, stamps each frame when it is dequeued, letterboxes a 640x640 copy for the model |
 | `segmenter` | `ros/segmenter_node.py` | newest frame -> `forward()` on the BPU -> copies the outputs and the frame into a shared-memory slot |
 | `segmenter_decode` | same file, worker process | decodes boxes and masks, outlines, grasp rectangles; publishes; serves the browser view; logs timing |
-| `sorter` | `ros/sorter_node.py` | tracks objects over frames, assigns bins, picks the next object and its grasp point |
+| `fr5_state` | `ros/fr5_state_node.py` | reads the arm state (read only): flange pose, joints, speed, errors, e-stop; publishes `/fr5/state` (JSON), `/fr5/flange_pose`, `/fr5/joint_states` |
+| `sorter` | `ros/sorter_node.py` | tracks objects over frames, assigns bins, places them on the table (mm), picks the next object and its grasp point |
 
 `/perception/detections` (`ai_msgs/PerceptionTargets`), one target per object,
 in camera pixels:
@@ -34,7 +36,8 @@ in camera pixels:
 - `type` = class, `rois[0]` = box, `points[0]` = outline (type `contour`,
   simplified to 1% of its perimeter);
 - attributes `conf`, `centre_x`, `centre_y`, `length_px`, `width_px`,
-  `angle_deg` (grasp across the short side), `area_px`;
+  `angle_deg` (grasp across the short side), `area_px`, `mean_y` (mean
+  brightness inside the mask, 0-255);
 - cups also `body_x`, `body_y`, `body_r`: the largest circle inside the mask,
   which is the mug body without its handle;
 - `perfs[]`: one entry per step (receive, wait, bpu, copy, handover, decode,
@@ -42,11 +45,15 @@ in camera pixels:
 
 `/sorter/objects` (`PerceptionTargets`): one target per tracked object with
 `track_id` and the attributes `bin`, `stable`, `graspable`, `seen`, `next`,
-`grasp_x`, `grasp_y`, `grasp_angle_deg`.
+`grasp_x`, `grasp_y`, `grasp_angle_deg` (pixels). Objects with a position
+also have `base_x`, `base_y`, `base_z_top`, `base_length`, `base_width`,
+`base_yaw_deg` (direction of the long side) and, for cups, `base_body_r`:
+millimetres and degrees in the arm's base frame.
 
 `/sorter/status` (`std_msgs/String`, JSON): `state` (`dry run` or
-`waiting for detections`), `detections_hz`, the object list, `next` and the
-number of objects per bin.
+`waiting for detections`), `detections_hz`, the arm state, the object list
+(with `why_not` reasons and `base_mm`), `next` and the number of objects per
+bin.
 
 ## Sorter logic
 
@@ -54,17 +61,139 @@ number of objects per bin.
 |------|------|---------------------|
 | match | each detection to the track with the highest box IoU | `match_iou` (0.3) |
 | class | confidence-weighted vote over the track's detections | - |
-| stable | seen in at least 8 of the last 10 frames, centre moved less than 15 px | `stable_frames` (8), `window` (10), `max_move_px` (15) |
+| stable | seen in at least 8 of the last 10 frames, centre moved less than 15 px (cups: the centre of the mug body, as the handle makes the outline's rectangle jump by up to 15 px) | `stable_frames` (8), `window` (10), `max_move_px` (15) |
 | drop | track not seen for 0.5 s | `lost_s` (0.5) |
-| not graspable | not stable, or within 10 px of the image border, or too wide for the gripper | `border_px` (10), `gripper_max_mm` (28) |
-| grasp point | cup: centre of the body circle; other objects: centre of the rotated rectangle, across its short side | - |
-| next object | graspable object with the most free space around its box; ties go to the higher confidence | - |
+| not graspable | not stable; within 10 px of the image border; no position (no fresh arm pose, arm moving or in error, not calibrated); cases or ruler wider than their class limit (see Checks) | `border_px` (10), `max_width_mm` (cases 45, ruler 28) |
+| position | footprint on the table from the outline, the arm pose and the class height (see below) | `heights_mm`, `cup_dark_height_mm` (70), `cup_dark_max_y` (90), `board_thickness_mm` (5) |
+| grasp point | cup: centre of the body circle; other objects: centre of the footprint rectangle, across its short side | - |
+| next object | graspable object with the most free space around its box; ties go to the higher confidence. The current choice stays while it is graspable, unless another has 40 px more free space | `switch_margin_px` (40) |
 
 Bins: cup -> A, banana -> B, rpi_case and rdkx5_case -> C, ruler -> D.
 
-The width check needs millimetres per pixel, which comes from the camera
-calibration. That is not done yet (`mm_per_px` = 0), so the check is off and
-the node says so at start-up.
+## Positions on the table
+
+With the camera calibration ([camera-calibration.md](camera-calibration.md),
+`config/`) and the arm's flange pose, a pixel becomes a ray in the base frame
+(`scripts/camera_model.py`). The sorter computes positions only for stable
+objects, at 10 Hz. It uses the arm pose only if the state is fresh, the arm
+reports no error, and the arm came to rest at least 0.1 s before the frame
+was taken.
+
+**Footprint.** An object seen from above shows its top. Away from the image
+centre it also shows the side facing the centre, so its outline is wider
+than the object. The outline is projected twice:
+
+- onto the plane of the object's top: the top face lands in the right place,
+  the side spills towards the camera;
+- onto the table: the base lands in the right place, the top spills outwards.
+
+For an upright object the two spills lie on opposite sides, so the overlap of
+the two projections is the footprint. From it come the centre, length, width
+and direction. For cups, the position is the largest circle inside the
+footprint: the mug body without its handle.
+
+On a synthetic 25 x 94 x 66 mm box (the case standing on its edge), the
+footprint is 25.3 mm wide, centre within 0.2 mm. That holds below the camera,
+150 mm off-centre and with the camera tilted 20°. Projected onto the top plane
+only, the same box measures 28-38 mm wide, so the cases would have been
+rejected as too wide.
+
+**Heights** (top above the table, measured):
+
+| object | as sorted | height |
+|---|---|---:|
+| white mug | standing | 95 mm |
+| dark mugs | standing | 70 mm |
+| banana | lying | 35 mm |
+| Raspberry Pi case | standing on its edge | 63 mm |
+| RDK X5 case | standing on its edge | 70 mm |
+| folded ruler | lying flat | 34 mm |
+
+The table is 5 mm below the calibration board's surface (board with plate):
+z = -5.7 mm. Both mugs are class `cup`. The segmenter publishes the mean
+brightness inside each mask, and a cup whose median brightness over the track
+is at most 90 counts as dark (70 mm). With one height for both, a mug 150 mm
+off-centre would be placed about 15 mm wrong. Measured brightness: dark mug
+24-34, a second, lighter dark cup 53-59, Raspberry Pi case 128-139, ruler
+139-145, banana 130-136. The white mug was not on the table in either test, so
+the threshold of 90 is not yet checked against it.
+
+### Checks
+
+- **Live calibration check** (`scripts/check_calib_live.py`, the board still
+  where it lay during the calibration): live frame and live arm pose put the
+  board corners 0.72 mm from their calibrated position on average, 1.19 mm
+  at worst. The pose was one the calibration never saw.
+- **Same objects, different arm poses** (`scripts/check_positions.py`; the
+  objects do not move, the arm is moved by hand; spread = largest distance of
+  one pose's position from the object's mean).
+
+  Second run, all objects fully in view, both cases standing on their edge.
+  4 poses: flange height 348 and 553 mm, flange yaw turned 8°, tilted 14°:
+
+  | object | poses | spread | width (real) | graspable |
+  |---|---:|---:|---|---|
+  | dark mug | 3 | 4.0 mm | 70-73 mm, body r 30-33 mm | 3/3 |
+  | second dark cup | 3 | 1.4 mm | 68-71 mm, body r 29-31 mm | 3/3 |
+  | banana | 4 | 3.2 mm | 83-88 mm | 4/4 |
+  | ruler | 4 | 1.2 mm | 21-24 mm (20) | 4/4 |
+  | RDK X5 case | 2 | 0.9 mm | 22-24 mm (25) | 2/2 |
+  | Raspberry Pi case | 3 | 3.4 mm | 30-42 mm (25) | 0/3 with the old 28 mm limit |
+
+  At the lowest pose only three objects were in the image. First run (4
+  poses, flange height 311-493 mm, tilted up to 39°): the fully visible mug
+  stayed within 1.8 mm, but the ruler (28 mm) and a flat RDK X5 case (14 mm)
+  were cut by the image border in some poses. The sorter never picks objects
+  at the border, and `check_positions.py` now leaves them out too.
+- **Width limits.** The standing Raspberry Pi case (25 mm) read 29-33 mm in
+  every frame at a fixed pose (42 mm once, from the highest pose), while the
+  ruler and the RDK X5 case read within 1-3 mm of their real width. With a
+  single limit of 28 mm (the 30 mm gripper less a margin) the case was never
+  graspable. The check only has to tell how an object stands, so each class
+  now has its own limit halfway between the side the gripper holds and the
+  next side up: cases 45 mm (25 mm standing, 63-67 mm lying flat), ruler
+  28 mm (20 mm lying flat, 34 mm on its side). The RDK X5 case lying flat
+  measured 67 mm and is still rejected. Grasping the case needs its position
+  to within about 2.5 mm (30 mm jaws on 25 mm), so the grasp will be planned
+  from a view straight above it at working height.
+
+### Arm state
+
+- **CPU.** The Fairino SDK by default asks the controller for 73 state fields
+  every 8 ms and decodes each packet in Python. That took a full A55 core
+  (97%). `fr5_state` asks for the 17 fields it uses every 40 ms (the SDK's
+  `SetRobotRealtimeStateConfig`, the stream subscription of this client):
+  15%.
+- **One client.** The controller serves the state stream to one client at a
+  time. A second connection got no state ("CNDE config timeout"). While the
+  pipeline runs, `capture_calib.py` and `fr5_read_state.py` get no live state.
+- **Lost route.** The board reaches the controller through a temporary
+  address and route on eth0 (`scripts/arm_route.sh`). These are lost when the
+  Ethernet link drops; it happened once during testing. Each failed SDK
+  connection then left threads behind that kept retrying (29 threads, a full
+  core). Now:
+  - the node creates no SDK connection while the controller does not answer
+    (TCP check, 1 s);
+  - when the state stops updating for 3 s, the node exits and the launch file
+    restarts it.
+
+  Tested by removing the route for 15 s. Meanwhile the node published
+  nothing, so the sorter reported "no arm pose". About 10 s after the route
+  came back the state was fresh again, at 15% CPU and no extra threads.
+- **Standing still.** The controller's TCP speed is noisy while the arm
+  stands still: over 30 s at rest, median 0.22 mm/s, at most 0.77 mm/s, while
+  the flange pose stayed within 0.005 mm. With a 0.5 mm/s limit, "still"
+  dropped about once a second, and every drop made the sorter forget all
+  positions until the arm had been still again. The limit is now 2 mm/s, and
+  a slow drift is caught by the pose check (0.2 mm or 0.1° since the arm came
+  to rest). After the change: no drop in 30 s.
+- **A steady choice.** The next object still changed 40-95 times a minute.
+  The mug's outline rectangle grows and shrinks with its handle, so its
+  centre jumped up to 15 px between frames and the mug kept failing the
+  "moved less than 15 px" test. The mug body's centre stays within 3 px and
+  is now used for cups. With that, and with the current choice kept unless
+  another object has clearly more free space, the next object stayed the same
+  for 60 s at rest.
 
 ## Why two processes
 
@@ -187,9 +316,15 @@ On the board, with the files in `~/dreamkeeper/ros/` and
 
 ```bash
 source /opt/tros/humble/setup.bash
-ros2 launch ~/dreamkeeper/ros/sorter.launch.py
+FR5_IP=<controller ip> LOCAL_IP=<free address in its subnet> ~/dreamkeeper/scripts/arm_route.sh
+FR5_IP=<controller ip> ros2 launch ~/dreamkeeper/ros/sorter.launch.py
 # options: model:=~/models/sorter_v3.bin conf:=0.5 width:=1920 height:=1080 view_port:=8080
+#          arm:=false (no arm state: objects are found, but get no position)
+#          heights_mm:=cup:95,banana:35,rpi_case:63,rdkx5_case:70,ruler:34
+#          max_width_mm:=rpi_case:45,rdkx5_case:45,ruler:28
 ```
+
+The calibration files are read from `~/dreamkeeper/config/`.
 
 - Browser view: `http://<board-ip>:8080/` (outlines, classes, frame rate,
   BPU and decode times, latency).
@@ -201,9 +336,14 @@ ros2 launch ~/dreamkeeper/ros/sorter.launch.py
 Only one program can open the camera: stop this pipeline before running
 `imx708_yolo.launch.py` or the test scripts.
 
+CPU with the arm state and positions (7 objects, 1080p): camera node 100%,
+decode process 80%, sorter 58%, BPU stage 25%, fr5_state 15%.
+
 ## Not done yet
 
-- Camera intrinsics and hand-eye calibration: grasp points are in pixels, and
-  the gripper width check is off.
+- Check the dark/white cup brightness threshold (90) with the white mug on
+  the table.
+- Grasp poses for the arm: the mug rim, the banana stem, the finger
+  orientation relative to the flange.
 - The bridge to the FR5 and the safety supervisor. Arm motion will be added
   only after a dry run and an explicit go, with someone at the e-stop.

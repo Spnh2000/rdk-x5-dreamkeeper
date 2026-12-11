@@ -153,8 +153,8 @@ that.
   higher would fix this, and would also test it.
 - **Left image edge.** No corners were seen in the left sixth of the image,
   so the lens model is extrapolated there.
-- **Table height.** The board surface is at z = -0.7 mm. The table lies
-  lower by the thickness of the board and its plate, which was not measured.
+- **Table height.** The board surface is at z = -0.7 mm; with the board
+  and its plate 5 mm thick, the table is at z = -5.7 mm.
 - **Object height.** Objects are not flat: the rim of a cup is far above the
   table. To place a pixel on the right height, the sorter must use each
   class's height. Otherwise a point seen off-centre is put too far out.
@@ -181,4 +181,11 @@ A pixel (u, v), seen with flange pose P, on a horizontal plane at height z:
    R = Rz(rz) · Ry(ry) · Rx(rx) and the translation in mm.
 3. Intersect the ray, put into the base frame, with the plane at height z.
 
-`calibrate_camera.py` (`chain_errors`) does the same for the board plane.
+`scripts/camera_model.py` does this (`CameraModel.to_plane`, and
+`footprint` for objects that are not flat). The sorter uses it (see
+[sorter-node.md](sorter-node.md)).
+
+To check the calibration later, leave the board where it lay and run
+`scripts/check_calib_live.py` while the sorter pipeline runs. The first check
+on 2026-12-11, from a pose not in the calibration set: 0.72 mm mean, 1.19 mm
+max.

@@ -1,7 +1,8 @@
-# Desk sorter perception, dry run: camera -> segmenter (BPU + CPU) -> sorter.
+# Desk sorter perception, dry run: camera -> segmenter (BPU + CPU) -> sorter, plus the arm pose.
 #
 #   source /opt/tros/humble/setup.bash
-#   ros2 launch ~/dreamkeeper/ros/sorter.launch.py
+#   FR5_IP=<controller ip> ros2 launch ~/dreamkeeper/ros/sorter.launch.py
+#   ros2 launch ~/dreamkeeper/ros/sorter.launch.py arm:=false      # camera only, no positions
 #   ros2 launch ~/dreamkeeper/ros/sorter.launch.py model:=$HOME/models/sorter_v3.bin conf:=0.5
 #   scripts/stop_sorter.sh          # stop a launch running in the background
 #
@@ -10,24 +11,29 @@
 #                                                               when the frame was dequeued
 #   segmenter  (BPU: model, CPU worker: decode) -> /perception/detections  ai_msgs/PerceptionTargets
 #              browser view with outlines at http://<board-ip>:<view_port>/
-#   sorter     (tracks, bins, next object)     -> /sorter/objects, /sorter/status (JSON)
-# The sorter is a dry run: no node here talks to the arm.
+#   fr5_state  (READ ONLY, controller IP from FR5_IP) -> /fr5/state (JSON), /fr5/flange_pose,
+#              /fr5/joint_states
+#   sorter     (tracks, bins, positions on the table with config/ calibration, next object)
+#              -> /sorter/objects, /sorter/status (JSON)
+# The sorter is a dry run: no node here sends anything to the arm; fr5_state only reads it.
 #
 # Only one program may open /dev/video8: stop other camera users first.
 import os
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def _node(script, *params):
+def _node(script, *params, condition=None, respawn=False):
     cmd = ["python3", os.path.join(HERE, script), "--ros-args"]
     for name, value in params:
         cmd += ["-p", [name + ":=", value]]
-    return ExecuteProcess(name=script[:-3], cmd=cmd, output="screen")
+    return ExecuteProcess(name=script[:-3], cmd=cmd, output="screen", condition=condition,
+                          respawn=respawn, respawn_delay=3.0)
 
 
 def generate_launch_description():
@@ -38,11 +44,23 @@ def generate_launch_description():
         DeclareLaunchArgument("width", default_value="1920"),
         DeclareLaunchArgument("height", default_value="1080"),
         DeclareLaunchArgument("view_port", default_value="8080", description="0 = no browser view"),
+        DeclareLaunchArgument("arm", default_value="true",
+                              description="read the arm pose (fr5_state, read only; needs FR5_IP)"),
+        DeclareLaunchArgument("heights_mm", default_value="cup:95,banana:35,rpi_case:63,"
+                              "rdkx5_case:70,ruler:34",
+                              description="top of each class above the table (mm); dark cups: "
+                              "sorter parameter cup_dark_height_mm"),
+        DeclareLaunchArgument("max_width_mm", default_value="rpi_case:45,rdkx5_case:45,ruler:28",
+                              description="widest footprint (mm) per class that still means "
+                              "standing / lying the graspable way"),
 
         _node("imx708_cam_node.py", ("width", arg("width")), ("height", arg("height")),
               ("topic", "/image_raw"), ("yolo_topic", "/image_yolo"), ("yolo_size", "640")),
         _node("segmenter_node.py", ("model", arg("model")), ("conf", arg("conf")),
               ("camera_width", arg("width")), ("camera_height", arg("height")),
               ("view_port", arg("view_port"))),
-        _node("sorter_node.py", ("image_width", arg("width")), ("image_height", arg("height"))),
+        # restarted when it exits: it does so when the arm state stops updating
+        _node("fr5_state_node.py", condition=IfCondition(arg("arm")), respawn=True),
+        _node("sorter_node.py", ("image_width", arg("width")), ("image_height", arg("height")),
+              ("heights_mm", arg("heights_mm")), ("max_width_mm", arg("max_width_mm"))),
     ])

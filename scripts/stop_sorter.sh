@@ -6,7 +6,7 @@
 # nodes), then SIGINT / SIGTERM / SIGKILL to whatever is left. The segmenter's
 # decode worker exits by itself when its parent is gone.
 launch='^[^ ]*python3? [^ ]*/ros2 launch .*sorter\.launch\.py'
-nodes='^[^ ]*python3? [^ ]*(imx708_cam_node|segmenter_node|sorter_node)\.py'
+nodes='^[^ ]*python3? [^ ]*(imx708_cam_node|segmenter_node|sorter_node|fr5_state_node)\.py'
 
 wait_gone() {  # wait_gone <pattern> <seconds>
     local i

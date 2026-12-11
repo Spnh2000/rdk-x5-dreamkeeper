@@ -33,6 +33,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from camera_model import EULER, T_from, T_pose, undistort_points  # noqa: E402
 from capture_calib import add_board_args, detect, make_board, make_detector  # noqa: E402
 
 MIN_CORNERS = 8
@@ -47,21 +48,6 @@ CRIT = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-10)
 
 # ---- rotations -----------------------------------------------------------------------
 
-def rot(axis, deg):
-    a = math.radians(deg)
-    c, s = math.cos(a), math.sin(a)
-    return {"x": np.array([[1, 0, 0], [0, c, -s], [0, s, c]]),
-            "y": np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]]),
-            "z": np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])}[axis]
-
-
-# Two readings of the arm's [rx, ry, rz]; the data decide which one is right.
-EULER = {
-    "rpy, R = Rz(rz) Ry(ry) Rx(rx)": lambda rx, ry, rz: rot("z", rz) @ rot("y", ry) @ rot("x", rx),
-    "xyz, R = Rx(rx) Ry(ry) Rz(rz)": lambda rx, ry, rz: rot("x", rx) @ rot("y", ry) @ rot("z", rz),
-}
-
-
 def to_euler(R, convention):
     """Inverse of EULER[convention], in degrees (away from gimbal lock)."""
     if convention.startswith("rpy"):
@@ -73,16 +59,6 @@ def to_euler(R, convention):
         ry = math.atan2(R[0, 2], math.hypot(R[0, 0], R[0, 1]))
         rz = math.atan2(-R[0, 1], R[0, 0])
     return [math.degrees(v) for v in (rx, ry, rz)]
-
-
-def T_from(R, t):
-    T = np.eye(4)
-    T[:3, :3], T[:3, 3] = R, np.ravel(t)
-    return T
-
-
-def T_pose(p, convention):
-    return T_from(EULER[convention](*p[3:]), p[:3])
 
 
 def T_rvec(rvec, tvec):
@@ -173,7 +149,7 @@ def border_fold_px(K, dist, size, samples=400):
     seen, and then shows ghost lines in an undistorted image)."""
     c = np.array([K[0, 2], K[1, 2]])
     for p in edge_points(size).reshape(-1, 2):
-        ray = cv2.undistortPoints(p.reshape(1, 1, 2), K, dist, criteria=CRIT).ravel()
+        ray = undistort_points(p.reshape(1, 1, 2), K, dist).ravel()
         r = np.linspace(0, 1, samples)[:, None] * ray
         pix, _ = cv2.projectPoints(np.c_[r, np.ones(samples)].reshape(-1, 1, 3),
                                    np.zeros(3), np.zeros(3), K, dist)
@@ -195,7 +171,7 @@ def fov_deg(K, dist, size):
     w, h = size
     pts = np.array([[[0, h / 2]], [[w - 1, h / 2]], [[w / 2, 0]], [[w / 2, h - 1]],
                     [[0, 0]], [[w - 1, h - 1]]], np.float32)
-    n = cv2.undistortPoints(pts, K, dist, criteria=CRIT).reshape(-1, 2)
+    n = undistort_points(pts, K, dist).reshape(-1, 2)
     ang = lambda a, b: math.degrees(math.acos(  # noqa: E731
         np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))))
     r = [np.array([x, y, 1.0]) for x, y in n]
@@ -220,7 +196,7 @@ def chain_errors(views, X, B, K, dist):
         rvec, tvec = rvec_of(T_cb), T_cb[:3, 3]
         px.append(reproj_rms(v, K, dist, rvec, tvec))
         # detected pixel -> ray -> board plane of the predicted pose -> board xy
-        rays = cv2.undistortPoints(v["img"], K, dist, criteria=CRIT).reshape(-1, 2)
+        rays = undistort_points(v["img"], K, dist).reshape(-1, 2)
         d = np.c_[rays, np.ones(len(rays))]
         n, t = T_cb[:3, 2], T_cb[:3, 3]
         s = (n @ t) / (d @ n)

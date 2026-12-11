@@ -23,7 +23,8 @@ during which the BPU was busy with the next frame.
 
 Target per object: type = class, rois[0] = box, points[0] = outline (type
 "contour", simplified to 1 % of its perimeter), attributes conf, centre_x, centre_y, length_px, width_px,
-angle_deg (grasp across the short side), area_px; cups also body_x, body_y,
+angle_deg (grasp across the short side), area_px, mean_y (mean brightness
+inside the mask, 0-255); cups also body_x, body_y,
 body_r (largest circle inside the mask: the mug body without its handle).
 
 Parameters: model, classes (sorter), conf (0.5), iou (0.5), image_topic
@@ -100,6 +101,16 @@ def as_heads(views, scales):
     return dict(heads), (views[PROTO], scales[PROTO])
 
 
+def mean_luma(luma, d):
+    """Mean brightness (0-255) of the letterboxed frame inside the detection's
+    mask: tells the white mug (95 mm) from the dark ones (70 mm)."""
+    x, y = d["mask_xy"]
+    m = d["mask"]
+    region = luma[y:y + m.shape[0], x:x + m.shape[1]]
+    sel = m[:region.shape[0], :region.shape[1]] > 0
+    return float(region[sel].mean()) if sel.any() else -1.0
+
+
 def describe(seg, d, geo):
     """One detection in camera pixels: box, simplified outline, grasp
     rectangle; for cups also the largest inscribed circle (mug body)."""
@@ -116,7 +127,8 @@ def describe(seg, d, geo):
          # every point is a Python object to build and parse (~20 us each on the A55)
          "outline": cv2.approxPolyDP(c, 0.01 * cv2.arcLength(c, True), True).reshape(-1, 2),
          "rect": g["rect"], "centre": g["centre"], "length": g["length"],
-         "width": g["width"], "angle": g["angle"], "area": g["area"]}
+         "width": g["width"], "angle": g["angle"], "area": g["area"],
+         "mean_y": d.get("mean_y", -1.0)}
     if d["cls"] == "cup":
         dist = cv2.distanceTransform(d["mask"], cv2.DIST_L2, 5)
         _, r, _, (mx, my) = cv2.minMaxLoc(dist)
@@ -176,6 +188,10 @@ class Decoder:
     def handle(self, slot, meta):
         d0 = time.monotonic()
         dets = self.seg.decode(*self.slots[slot], self.cfg.conf, self.cfg.iou, roi=self.roi)
+        luma = self.views[slot][FRAME][:self.seg.SIZE * self.seg.SIZE].reshape(
+            self.seg.SIZE, self.seg.SIZE)
+        for d in dets:
+            d["mean_y"] = mean_luma(luma, d)
         frame = self.views[slot][FRAME].copy() if self.viewer else None
         self.free.put(slot)                 # detections hold their own arrays now
         objs = [o for d in dets if (o := describe(self.seg, d, self.geo)) is not None]
@@ -218,7 +234,7 @@ class Decoder:
                 m.Point32(x=float(x), y=float(y), z=0.0) for x, y in o["outline"]])]
             attrs = {"conf": o["conf"], "centre_x": o["centre"][0], "centre_y": o["centre"][1],
                      "length_px": o["length"], "width_px": o["width"], "angle_deg": o["angle"],
-                     "area_px": o["area"]}
+                     "area_px": o["area"], "mean_y": o["mean_y"]}
             if "body" in o:
                 attrs.update(body_x=o["body"][0], body_y=o["body"][1], body_r=o["body"][2])
             t.attributes = [m.Attribute(type=k, value=float(v), confidence=float(o["conf"]))
