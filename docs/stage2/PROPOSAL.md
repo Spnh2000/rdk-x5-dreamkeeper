@@ -26,13 +26,13 @@ lab. Up to 8 objects lie on the table at random positions and angles, not
 stacked. Three labelled bins stand at fixed positions in the arm's reach.
 
 **Objects and bins:** classes that YOLO (COCO) recognises and that the
-gripper can hold by a part narrower than its 40 mm stroke:
+gripper can hold by a part narrower than its 30 mm opening:
 
 | Bin | Classes | Grasped at |
 |-----|---------|------------|
-| A: drinkware | `bottle`, `cup` | bottle neck or cap; cup rim (one finger inside, one outside) |
+| A: drinkware | `cup` | cup rim (one finger inside, one outside) or handle |
 | B: cutlery | `fork`, `knife`, `spoon` | handle |
-| C: other | `scissors`, `toothbrush`, `banana` | handle / middle |
+| C: other | `scissors`, `banana` | scissors handle; banana stem end (the middle is wider than 30 mm) |
 | no bin | anything else stays on the table and is reported | |
 
 **Constraints:**
@@ -43,7 +43,7 @@ gripper can hold by a part narrower than its 40 mm stroke:
 | One camera, no depth sensor | objects are assumed to lie on the known table plane; height comes from the arm pose, not from the image |
 | Camera ribbon cable is short | the RDK X5 rides on the arm next to the camera (built: 3D-printed camera bracket at the wrist, board fixed to the arm); only power and Ethernet run along the arm |
 | Shared workplace, real industrial arm | collaborative mode, reduced speed, software workspace limits, emergency stop always reachable |
-| Jodell EPG40-050 gripper: 0–40 mm stroke, 2–50 N per finger, about 0.8 kg recommended load | objects must offer a grasp point narrower than about 38 mm and weigh under 0.8 kg; the grasp point is chosen per class |
+| Jodell EPG40-050 gripper: opens 30 mm as fitted, 2–50 N per finger, about 0.8 kg recommended load | objects must offer a grasp point narrower than about 28 mm and weigh under 0.8 kg; the grasp point is chosen per class. A 25 mm part leaves only ±2.5 mm for positioning, so the close-up check is essential |
 | Lighting not controlled | auto exposure plus a confidence threshold |
 
 ## 3. Intended user and interaction
@@ -136,7 +136,7 @@ page, safety supervisor, documentation and a public demo video.
 | Item | Value |
 |------|-------|
 | Arm | Fairino FR5, 6 axes, 5 kg payload, controller software v3.9.8 |
-| Gripper | Jodell EPG40-050: 0–40 mm stroke, 2–50 N per finger, Modbus RTU (RS-485), 24 V |
+| Gripper | Jodell EPG40-050: opens 30 mm as fitted, 2–50 N per finger, Modbus RTU (RS-485), 24 V; configured on the controller as gripper 3 |
 | Safety | collaborative speed limit 250 mm/s, collision detection active, emergency stop within reach of the operator |
 | Network | RDK X5 connected to the controller's Ethernet network |
 | Mounting | IMX708 camera on a 3D-printed bracket at the wrist; RDK X5 fixed to the arm |

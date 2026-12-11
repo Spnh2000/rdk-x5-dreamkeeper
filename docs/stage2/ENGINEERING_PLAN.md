@@ -22,7 +22,7 @@ equipment by the participant's workplace).
 | 9 | Flexible Ethernet cable, Cat 6, 3 m | 1 | any | 1 Gbit/s | – | provided |
 | 10 | 5-port Ethernet switch (RDK X5 + controller + laptop) | 1 | any unmanaged switch | 5 V or 12 V | – | provided |
 | 11 | ChArUco calibration board, printed on a rigid plate | 1 | self-printed | – | 5 | to make |
-| 12 | Test objects: bottles, cups, cutlery, scissors, toothbrushes, bananas | ~20 | household | – | – | owned |
+| 12 | Test objects: cups, cutlery, scissors, bananas | ~20 | household | – | – | owned |
 | 13 | Three sorting bins, labelled | 3 | any trays | – | 10 | to buy |
 | | **To buy or make in total** | | | | **≈ 15** | |
 

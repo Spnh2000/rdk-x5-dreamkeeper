@@ -1,0 +1,31 @@
+Readiness:
+  [OK] automatic mode       robot_mode=0 (0=auto, 1=manual)
+  [OK] arm enabled          rbtEnableState=1
+  [OK] no error             error=0/0
+  [OK] e-stop released      EmergencyStop=0
+  [OK] no safety stop       SI0=0 SI1=0
+  [OK] no collision         collisionState=0
+  [OK] standing still       motion_done=1 robot_state=1 (1=stopped)
+
+Tool frame 19, work-object frame 19
+Start pose  [ -442.75,   -41.75,   353.48,   -52.04,    79.57,   136.71]
+Target pose [ -442.75,   -41.75,   403.48,   -52.04,    79.57,   136.71]  (+50 mm in z)
+Speed 5.0 % of maximum, watchdog 60.0 mm/s
+Joints now    [    3.31,   -68.70,   129.87,  -129.06,   100.05,   -85.42]
+Target joints [    3.31,   -75.96,   128.23,  -120.16,   100.05,   -85.42]  (largest change 8.9 deg)
+
+MOVING IN 5 s. Operator at the emergency stop, nobody near the arm.
+  5 ...
+  4 ...
+  3 ...
+  2 ...
+  1 ...
+MoveL up ...
+  error 0, done True, 3.5 s, pose [ -442.76,   -41.77,   403.25,   -52.15,    79.57,   136.60], z offset +49.77 mm
+MoveL back ...
+  error 0, done True, 3.5 s, pose [ -442.75,   -41.75,   353.68,   -51.98,    79.57,   136.77], z offset +0.21 mm
+
+Highest tool speed seen: 24.1 mm/s
+End pose    [ -442.74,   -41.75,   353.69,   -51.97,    79.57,   136.78]
+Position error after return: +0.01, +0.01, +0.21 mm
+RPC connection closed.

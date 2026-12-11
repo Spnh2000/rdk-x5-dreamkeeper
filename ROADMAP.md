@@ -13,7 +13,7 @@ gantt
   Bring-up, IMX708 driver, YOLO on BPU   :done,   s1, 2026-11-01, 2026-11-10
   section Stage 2 Build
   Concept, hardware facts                :done,   c1, 2026-11-11, 2026-11-17
-  Proposal, architecture, plan           :active, c2, 2026-11-17, 2026-11-26
+  Proposal, architecture, plan           :done,   c2, 2026-11-17, 2026-11-26
   section Stage 3 Launch
   M1 perception + arm connection         :        w1, 2026-11-27, 2026-12-03
   M2 first object sorted end to end      :        w2, 2026-12-04, 2026-12-10
@@ -28,13 +28,13 @@ gantt
 - [x] ROS 2 camera node, letterboxed 640x640 input for the BPU
 - [x] YOLOv8n on the BPU: 56 detections/s, 7 ms inference, 21 % BPU load
 
-### Stage 2 (11–26 Nov) — design
+### Stage 2 (11–26 Nov) — done
 - [x] Concept: FR5 + Jodell EPG40-050 + wrist camera, desk sorting into 3 bins
 - [x] Hardware facts verified on site; RDK X5 and camera mounted on the arm
 - [x] [Proposal](docs/stage2/PROPOSAL.md)
 - [x] [Architecture](docs/stage2/ARCHITECTURE.md)
 - [x] [Engineering plan](docs/stage2/ENGINEERING_PLAN.md): BOM, schedule, risks, repository structure
-- [ ] Showcase PR and community post
+- [x] [Showcase PR](https://github.com/D-Robotics/Robotics-Dream-Keeper-Challenge-Winter/pull/16) and community post
 
 ### M1: perception + arm connection (27 Nov – 3 Dec)
 - [ ] YOLOv8n-seg on the BPU at ≥ 30 fps with masks (or the fallback from risk 2)

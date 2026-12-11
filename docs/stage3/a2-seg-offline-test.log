@@ -1,0 +1,82 @@
+# YOLOv8n-seg (COCO, stock D-Robotics model) on the 17 A2 frames, BPU via hobot_dnn, conf 0.25
+# 2026-12-04, RDK X5, scripts/test_seg_offline.py --data ~/survey
+
+closeup_11_knife: 1 objects (BPU 10.1 ms, decode 35.9 ms)
+  scissors     0.28  centre (   917,   652) px  mask    58558 px2  length   873 px  width   103 px  grasp angle   88.9 deg
+
+closeup_12_spoon: 1 objects (BPU 8.3 ms, decode 25.2 ms)
+  scissors     0.39  centre (   934,   592) px  mask    81014 px2  length   933 px  width   201 px  grasp angle   90.0 deg
+
+closeup_13_fork: 1 objects (BPU 8.1 ms, decode 23.1 ms)
+  toothbrush   0.46  centre (   957,   623) px  mask    61366 px2  length   914 px  width   132 px  grasp angle   89.1 deg
+
+closeup_14_mug: 0 objects (BPU 10.3 ms, decode 11.3 ms)
+
+closeup_15_banana: 1 objects (BPU 8.0 ms, decode 15.9 ms)
+  banana       0.91  centre (  1003,   559) px  mask   163318 px2  length   936 px  width   430 px  grasp angle  100.6 deg
+
+closeup_16_rpi_case: 0 objects (BPU 7.9 ms, decode 11.3 ms)
+
+closeup_17_rdkx5_case: 0 objects (BPU 7.8 ms, decode 13.9 ms)
+
+survey_01: 0 objects (BPU 8.3 ms, decode 11.3 ms)
+
+survey_02: 1 objects (BPU 7.8 ms, decode 18.1 ms)
+  banana       0.63  centre (  1062,   379) px  mask    49000 px2  length   503 px  width   251 px  grasp angle  147.1 deg
+
+survey_03: 2 objects (BPU 7.9 ms, decode 20.7 ms)
+  chair        0.39  centre (  1834,   546) px  mask    91215 px2  length   642 px  width   165 px  grasp angle  180.0 deg
+  chair        0.27  centre (  1720,   435) px  mask    94630 px2  length   420 px  width   393 px  grasp angle  180.0 deg
+
+survey_04: 0 objects (BPU 7.8 ms, decode 11.8 ms)
+
+survey_05: 2 objects (BPU 7.9 ms, decode 22.9 ms)
+  banana       0.77  centre (  1181,   407) px  mask    49108 px2  length   520 px  width   247 px  grasp angle   91.8 deg
+  cup          0.45  centre (   920,   198) px  mask    36940 px2  length   228 px  width   207 px  grasp angle  180.0 deg
+
+survey_06: 3 objects (BPU 7.8 ms, decode 29.8 ms)
+  banana       0.93  centre (  1256,   346) px  mask    90639 px2  length   698 px  width   329 px  grasp angle   92.1 deg
+  cup          0.66  centre (   909,   112) px  mask    49342 px2  length   282 px  width   225 px  grasp angle   90.0 deg
+  fork         0.27  centre (  1150,   717) px  mask    37652 px2  length   745 px  width   103 px  grasp angle   63.4 deg
+
+survey_07: 1 objects (BPU 7.8 ms, decode 17.9 ms)
+  scissors     0.32  centre (   743,   511) px  mask    19377 px2  length   434 px  width    93 px  grasp angle  124.1 deg
+
+survey_08: 2 objects (BPU 7.8 ms, decode 24.3 ms)
+  toilet       0.40  centre (   352,   820) px  mask   225018 px2  length   579 px  width   489 px  grasp angle   90.0 deg
+  banana       0.27  centre (  1422,   455) px  mask    31910 px2  length   418 px  width   140 px  grasp angle  172.6 deg
+
+survey_09: 2 objects (BPU 7.8 ms, decode 24.2 ms)
+  banana       0.60  centre (  1330,   170) px  mask    52470 px2  length   532 px  width   248 px  grasp angle  125.7 deg
+  scissors     0.35  centre (   521,   684) px  mask    20722 px2  length   569 px  width    55 px  grasp angle  151.9 deg
+
+survey_10: 1 objects (BPU 7.9 ms, decode 18.0 ms)
+  scissors     0.28  centre (  1178,   635) px  mask    18783 px2  length   538 px  width    54 px  grasp angle  151.9 deg
+
+17 images. BPU forward (Python API) mean 8.1 ms, decode + masks on CPU mean 18.7 ms
+
+# YOLO-World (hobot_yolo_world, offline vocabulary), texts cup,knife,fork,spoon,banana,scissors,box, score >= 0.05, boxes in 640x640 letterbox px
+== closeup_11_knife.jpg
+== closeup_12_spoon.jpg
+  scissors 0.24 [154.353 298.787 469.909 372.159]
+  knife 0.13 [152.839 300.301 470.288 372.617]
+== closeup_13_fork.jpg
+== closeup_14_mug.jpg
+== closeup_15_banana.jpg
+== closeup_16_rpi_case.jpg
+== closeup_17_rdkx5_case.jpg
+== survey_01.jpg
+  scissors 0.09 [0.33858 135.074 639.976 500.242]
+== survey_02.jpg
+  scissors 0.07 [0.856408 133.181 636.989 506.317]
+== survey_03.jpg
+  scissors 0.12 [0 137.045 538.342 490.941]
+  knife 0.07 [1.31449 133.699 540.673 500.461]
+== survey_04.jpg
+== survey_05.jpg
+== survey_06.jpg
+  cup 0.05 [257.52 139.814 349.216 215.875]
+== survey_07.jpg
+== survey_08.jpg
+== survey_09.jpg
+== survey_10.jpg

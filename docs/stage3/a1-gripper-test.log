@@ -1,0 +1,40 @@
+Readiness:
+  [OK] automatic mode       robot_mode=0 (0=auto, 1=manual)
+  [OK] arm enabled          rbtEnableState=1
+  [OK] no error             error=0/0
+  [OK] e-stop released      EmergencyStop=0
+  [OK] no safety stop       SI0=0 SI1=0
+  [OK] no collision         collisionState=0
+  [OK] standing still       motion_done=1 robot_state=1 (1=stopped)
+  [OK] gripper number       configured on the controller: 3, requested: 3
+  [OK] gripper active       gripper_active=0x0005
+  [OK] gripper fault-free   gripper_fault=0
+
+Tool frame 19, work-object frame 19
+Start pose  [ -442.75,   -41.76,   353.47,   -52.05,    79.57,   136.70]
+Target pose [ -442.75,   -41.76,   403.47,   -52.05,    79.57,   136.70]  (+50 mm in z)
+Speed 5.0 % of maximum, watchdog 60.0 mm/s
+Gripper 3: close to 0 %, open to 100 % (speed 30 %, force 20 %)
+Joints now    [    3.31,   -68.70,   129.87,  -129.06,   100.05,   -85.42]
+Target joints [    3.31,   -75.96,   128.23,  -120.16,   100.05,   -85.42]  (largest change 8.9 deg)
+
+MOVING IN 5 s. Operator at the emergency stop, nobody near the arm.
+  5 ...
+  4 ...
+  3 ...
+  2 ...
+  1 ...
+Gripper close ...
+  error 0, motion done [1, 0], position 0 %, fault 0
+Gripper open ...
+  error 0, motion done [1, 0], position 0 %, fault 0
+
+Highest tool speed seen: 0.8 mm/s
+End pose    [ -442.75,   -41.76,   353.47,   -52.05,    79.57,   136.70]
+Position error after return: -0.00, +0.00, +0.00 mm
+RPC connection closed.
+
+Note: the position printed above was read 0.3 s after each command and lagged
+behind. A read-only check a few seconds later reported position 100 % (open),
+no error, no gripper fault. The script now waits for the reported position to
+reach the target before it prints it.
