@@ -28,7 +28,7 @@ imx708_cam ──/image_raw (1920x1080 NV12)
 | `segmenter` | `ros/segmenter_node.py` | newest frame -> `forward()` on the BPU -> copies the outputs and the frame into a shared-memory slot |
 | `segmenter_decode` | same file, worker process | decodes boxes and masks, outlines, grasp rectangles; publishes; serves the browser view; logs timing |
 | `fr5_state` | `ros/fr5_state_node.py` | reads the arm state (read only): flange pose, joints, speed, errors, e-stop; publishes `/fr5/state` (JSON), `/fr5/flange_pose`, `/fr5/joint_states` |
-| `sorter` | `ros/sorter_node.py` | tracks objects over frames, assigns bins, places them on the table (mm), picks the next object and its grasp point |
+| `sorter` | `ros/sorter_node.py` | tracks objects over frames, assigns bins, places them on the table (mm), plans a grasp for each (`scripts/grasp_plan.py`), picks the next object |
 
 `/perception/detections` (`ai_msgs/PerceptionTargets`), one target per object,
 in camera pixels:
@@ -65,7 +65,7 @@ bin.
 | drop | track not seen for 0.5 s | `lost_s` (0.5) |
 | not graspable | not stable; within 10 px of the image border; no position (no fresh arm pose, arm moving or in error, not calibrated); cases or ruler wider than their class limit (see Checks) | `border_px` (10), `max_width_mm` (cases 45, ruler 28) |
 | position | footprint on the table from the outline, the arm pose and the class height (see below) | `heights_mm`, `cup_dark_height_mm` (70), `cup_dark_max_y` (90), `board_thickness_mm` (5) |
-| grasp point | cup: centre of the body circle; other objects: centre of the footprint rectangle, across its short side | - |
+| grasp | where the fingers go, which way they close, how deep (see Grasp plans); no clear grasp -> not graspable | `tcp_length_mm`, `jaw_flange_deg` (-45), `finger_length_mm` (30), `finger_thickness_mm` (10), `finger_width_mm` (20), `gripper_body_r_mm` (45), `grasp_margin_mm` (3) |
 | next object | graspable object with the most free space around its box; ties go to the higher confidence. The current choice stays while it is graspable, unless another has 40 px more free space | `switch_margin_px` (40) |
 
 Bins: cup -> A, banana -> B, rpi_case and rdkx5_case -> C, ruler -> D.
@@ -194,6 +194,87 @@ the threshold of 90 is not yet checked against it.
   is now used for cups. With that, and with the current choice kept unless
   another object has clearly more free space, the next object stayed the same
   for 60 s at rest.
+
+## Grasp plans
+
+`scripts/grasp_plan.py`, called by the sorter for every graspable object,
+works out where the fingers go, which way they close and how deep, in the
+base frame. Nothing is sent to the arm. The plan is in `/sorter/status`
+(`grasp`), in `/sorter/objects` (`pick_x`, `pick_y`, `pick_z`, `pick_jaw_deg`,
+`pick_rz_deg`) and in the "next" log line.
+
+The Jodell EPG40-050 sits straight on the flange. Its fingers open 30 mm and
+reach 30 mm below the gripper body. Seen from above with the flange pointing
+down, they close sideways to the camera: along -45° in the flange frame (the
+camera sits at -135°).
+
+| object | rule | where | jaws | fingertips |
+|---|---|---|---|---|
+| Raspberry Pi case, RDK X5 case | across | footprint centre | across the long side | 20 mm below the top |
+| folded ruler | across | footprint centre | across the long side | 17 mm below the top (half its height) |
+| mug | rim | on the rim, one finger inside the mug | radial | 20 mm below the rim |
+| banana | stem | on the stalk | across the stalk | 15 mm above the table |
+
+- **Mug.** The rim is the body circle less half the wall (5 mm). The handle
+  is the footprint point farthest from the body centre, if it lies more than
+  8 mm outside the body circle; places within 60° of it are skipped. Of the
+  places round the rim (every 15°), the first that is clear, least wrist turn
+  first. The rim grasp tolerates about 10 mm of error across the wall: the
+  wall only has to lie between the open fingers.
+- **Banana.** The outline is projected onto a plane 15 mm above the table:
+  the stalk lies low, and the footprint (made for upright objects) would cut a
+  thin, low stalk away. That outline is opened with a disc 22 mm wide; what
+  the opening removes is narrower than 22 mm, and its largest piece is the
+  stalk (the blossom end is shorter). On the stalk, counting from the banana
+  body, the first place where the finger pads stay clear of the banana. A
+  first version sliced the banana across its main axis; the real banana is
+  curved so much (its outline spans 156 x 154 mm) that the slices cut its ends
+  at a slant, and no stalk was found.
+- **Clearance**, against every object the camera sees (objects not yet stable
+  by their outline on the table, which covers their footprint):
+  - each finger (10 mm along the jaws, 20 mm across, plus 3 mm) must not touch
+    an object whose top is above the fingertips;
+  - the gripper body (a disc of 45 mm radius, 30 mm above the fingertips,
+    plus 3 mm) must not touch an object whose top reaches it;
+  - the outer finger on the mug and both fingers on the stalk must not touch
+    the handle or the banana body.
+
+  An object without a clear grasp is not graspable (for example "fingers
+  would touch rpi_case #2"). Things that are not one of the five classes are
+  not seen: keep them away from the objects.
+- **Jaw gap.** The cases leave 2.5 mm per side (30 mm jaws, 25 mm case), the
+  ruler 5 mm.
+- **Wrist.** The flange points straight down (rx 180°, ry 0°), rz = jaw
+  direction - 45° or that + 180° (the jaws are symmetric), whichever is
+  nearer the current rz. Checked with the calibration's pose convention: the
+  jaws come out in the planned direction, the camera at 90° to them.
+- **Flange pose** = fingertips + the flange-to-fingertip length, straight up.
+  That length is not measured yet (`tcp_length_mm`), so no flange pose is
+  given. Tool 19 on the controller (x 130, y -130, z 140 mm, rx -4°, ry 60°,
+  rz -47°) does not fit a gripper straight on the flange and is not used. The
+  state stream reports work object 1 as (100, 200, 300, 10°, 20°, 30°)
+  although it reads as zero by number: the arm bridge will set its frames
+  explicitly.
+
+Tests: `python3 scripts/grasp_plan.py` (synthetic scene: a standing case;
+neighbours 28, 50 and 60 mm away; a low neighbour; a mug with a handle; a
+curved banana with a 32 mm stalk). Live, 2026-12-11, flange at z 411 mm
+pointing down (the arm showed error [1, 32]; the plans were made by a copy of
+the sorter that ignores the error code, the pose being valid):
+
+| object | grasp | jaws | wrist turn |
+|---|---|---|---|
+| dark mug | rim, 32 mm from the body centre, fingertips at z 44 | radial | 1° |
+| Raspberry Pi case | centre, fingertips at z 37 | 98°, across | 7° |
+| RDK X5 case | centre, fingertips at z 44 | 90°, across | 0° |
+| banana | on the stalk at (-345, -69), fingertips at z 9 | across the stalk | 23° |
+
+Time on the A55: planning all objects took 158 ms per cycle at first (the
+stalk search, an opening with a 45 px disc). Two distance transforms instead
+of the disc, a 1 mm grid for the stalk and a quick check that skips objects
+far from the gripper brought it to 23 ms. A plan is reused for 0.5 s while
+the arm stays at rest (at once anew after it moved); the planning now costs
+about 7% of a core. The arm bridge will plan again just before it acts.
 
 ## Why two processes
 
@@ -343,7 +424,8 @@ decode process 80%, sorter 58%, BPU stage 25%, fr5_state 15%.
 
 - Check the dark/white cup brightness threshold (90) with the white mug on
   the table.
-- Grasp poses for the arm: the mug rim, the banana stem, the finger
-  orientation relative to the flange.
+- Measure the gripper: flange face to fingertips (`tcp_length_mm`), finger
+  size, gripper body; check the jaw direction with the fingers open around
+  an object.
 - The bridge to the FR5 and the safety supervisor. Arm motion will be added
   only after a dry run and an explicit go, with someone at the e-stop.

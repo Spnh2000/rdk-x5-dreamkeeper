@@ -34,6 +34,13 @@ the gripper (30 mm) holds and the next side up, because the measured width of
 a standing case reads up to ~7 mm wide (mask edges, a slight lean): a case
 lying flat (63-67 mm) is rejected, a standing one (25 mm) is not.
 
+Grasp (scripts/grasp_plan.py): for each graspable object where the fingers go,
+which way they close and how deep, in the base frame: cases and ruler at the
+centre across the long side, cups on the rim away from the handle, the banana
+at its stalk; fingers and gripper body kept clear of every other object seen
+(objects not yet stable by their outline on the table). No grasp -> not
+graspable. The flange pose needs tcp_length_mm (flange to fingertips).
+
 Next object: the graspable one with the most free space around it (gap
 between image boxes). The current choice is kept while it stays graspable,
 unless another object has switch_margin_px more free space: the gaps change by
@@ -53,6 +60,7 @@ import signal
 import sys
 import time
 
+import numpy as np
 import rclpy
 from ai_msgs.msg import Attribute, PerceptionTargets, Roi, Target
 from rclpy.node import Node
@@ -75,6 +83,7 @@ HEIGHTS_MM = "cup:95,banana:35,rpi_case:63,rdkx5_case:70,ruler:34"
 BOARD_THICKNESS_MM = 5.0    # calibration board with its plate: table = board surface - 5 mm
 STILL_BEFORE_FRAME_NS = 100_000_000   # the arm must have rested this long before the frame
 ARM_MAX_AGE_S = 0.5
+GRASP_REUSE_S = 0.5
 
 
 def iou(a, b):
@@ -176,7 +185,13 @@ class Sorter(Node):
                               ("max_width_mm", MAX_WIDTH_MM), ("heights_mm", HEIGHTS_MM),
                               ("cup_dark_height_mm", 70.0), ("cup_dark_max_y", 90.0),
                               ("board_thickness_mm", BOARD_THICKNESS_MM),
-                              ("table_z_mm", float("nan"))):
+                              ("table_z_mm", float("nan")),
+                              # gripper (scripts/grasp_plan.py); tcp_length_mm: flange face
+                              # to fingertips, not measured yet -> no flange pose
+                              ("tcp_length_mm", float("nan")), ("jaw_flange_deg", -45.0),
+                              ("finger_length_mm", 30.0), ("finger_thickness_mm", 10.0),
+                              ("finger_width_mm", 20.0), ("gripper_body_r_mm", 45.0),
+                              ("grasp_margin_mm", 3.0)):
             self.declare_parameter(name, default)
         self.p = {n: self.get_parameter(n).value for n in (
             "image_width", "image_height", "window", "stable_frames", "max_move_px", "lost_s",
@@ -191,7 +206,14 @@ class Sorter(Node):
         try:
             sys.path.insert(0, self.get_parameter("scripts_dir").value)
             from camera_model import CameraModel
+            import grasp_plan
             self.cam = CameraModel(self.get_parameter("calib_dir").value)
+            self.gp = grasp_plan
+            self.grasp_p = dict(grasp_plan.PARAMS, **{k: self.get_parameter(n).value for k, n in (
+                ("tcp_len_mm", "tcp_length_mm"), ("jaw_flange_deg", "jaw_flange_deg"),
+                ("finger_len_mm", "finger_length_mm"), ("finger_t_mm", "finger_thickness_mm"),
+                ("finger_w_mm", "finger_width_mm"), ("body_r_mm", "gripper_body_r_mm"),
+                ("margin_mm", "grasp_margin_mm"))})
             tz = self.get_parameter("table_z_mm").value
             self.table_z = (self.cam.board_z - self.get_parameter("board_thickness_mm").value
                             if math.isnan(tz) else tz)
@@ -207,6 +229,8 @@ class Sorter(Node):
 
         self.tracks, self.next_id = [], 1
         self.view, self.next_obj, self.last_next = [], None, None
+        self.geom = {}                      # track id -> shape on the table, for grasp planning
+        self.grasp_cache = {}               # track id -> (arm rest start, time, plan)
         self.n_msgs, self.t_last_msg, self.t_rate = 0, None, time.monotonic()
         self.rate, self.header = 0.0, None
         self.arm, self.arm_t = None, None
@@ -278,8 +302,9 @@ class Sorter(Node):
             return self.cup_dark[0]
         return self.heights.get(cls)
 
-    def locate(self, cls, det, pose, h):
-        """Footprint of a detection in the base frame, or None."""
+    def locate(self, tid, cls, det, pose, h):
+        """Footprint of a detection in the base frame, or None. Its shape goes
+        to self.geom for the grasp planner."""
         if h is None or len(det["outline"]) < 3:
             return None
         fp = self.cam.footprint(det["outline"], pose, self.table_z + h, self.table_z)
@@ -289,7 +314,16 @@ class Sorter(Node):
                "length": fp["length"], "width": fp["width"], "yaw_deg": fp["yaw_deg"]}
         if cls == "cup":                    # mug body: largest circle inside the footprint
             out.update({"x": fp["circle"][0], "y": fp["circle"][1], "body_r": fp["circle"][2]})
-        return {k: round(v, 1) for k, v in out.items()}
+        out = {k: round(v, 1) for k, v in out.items()}
+        geo = dict(out, id=tid, poly=fp["polygon"], circle=fp["circle"])
+        geo["class"] = cls
+        if cls == "banana":                 # the stalk lies low: its outline at that height
+            stem = self.cam.to_plane(det["outline"], pose,
+                                     self.table_z + self.grasp_p["stem_z_mm"])[:, :2]
+            if not np.isnan(stem).any():
+                geo["stem_poly"] = stem
+        self.geom[tid] = geo
+        return out
 
     def evaluate(self, tr):
         p, d = self.p, tr.det
@@ -298,13 +332,21 @@ class Sorter(Node):
         b = p["border_px"]
         at_border = (box[0] <= b or box[1] <= b or box[2] >= p["image_width"] - b
                      or box[3] >= p["image_height"] - b)
-        base, no_pos = None, None
-        if stable:
-            pose, no_pos = self.arm_pose_for(d["stamp_ns"])
-            if pose is not None:
-                base = self.locate(cls, d, pose, self.height(cls, tr))
+        base = None
+        pose, no_pos = self.arm_pose_for(d["stamp_ns"])
+        h = self.height(cls, tr)
+        if pose is not None:
+            if stable:
+                base = self.locate(tr.id, cls, d, pose, h)
                 if base is None:
                     no_pos = "no footprint"
+            if tr.id not in self.geom and h is not None and len(d["outline"]) >= 3:
+                # not placed (yet): its outline on the table, which covers its footprint,
+                # so grasps still keep clear of it
+                rough = self.cam.to_plane(d["outline"], pose, self.table_z)[:, :2]
+                if not np.isnan(rough).any():
+                    self.geom[tr.id] = {"id": tr.id, "class": cls, "z_top": self.table_z + h,
+                                        "poly": rough}
         too_wide = base is not None and base["width"] > self.max_width.get(cls, math.inf)
         why = [w for w, bad in (("not stable", not stable), ("at image border", at_border),
                                 (no_pos, stable and base is None),
@@ -318,8 +360,40 @@ class Sorter(Node):
         return {"id": tr.id, "class": cls, "bin": BINS.get(cls, "?"), "conf": round(d["conf"], 2),
                 "seen": sum(tr.hits), "stable": stable, "graspable": not why, "why_not": why,
                 "box": [round(v) for v in box], "brightness": round(tr.mean_y()),
-                "base_mm": base,
+                "base_mm": base, "grasp": None,
                 "grasp_px": {k: round(v, 1) for k, v in grasp.items()}}
+
+    def plan_grasps(self):
+        """A grasp for every graspable object (scripts/grasp_plan.py); an object
+        without one (fingers or gripper would touch something) is not graspable.
+        A plan is reused for GRASP_REUSE_S while the arm stays at rest (new plans
+        at once after it moved): planning all objects took ~25 ms per cycle, the
+        banana's stalk search most of it. The arm bridge plans again before it
+        acts."""
+        if self.cam is None or self.arm is None:
+            return
+        rz = self.arm["flange_pose"][5]
+        key = self.arm.get("still_since_ns")
+        now = time.monotonic()
+        cache = {}
+        for o in self.view:
+            if not o["graspable"] or o["id"] not in self.geom:
+                continue
+            old = self.grasp_cache.get(o["id"])
+            if old and old[0] == key and now - old[1] <= GRASP_REUSE_S:
+                g = old[2]
+                cache[o["id"]] = old
+            else:
+                others = [g for i, g in self.geom.items() if i != o["id"]]
+                g = self.gp.plan(self.geom[o["id"]], others, self.grasp_p, self.table_z, rz)
+                cache[o["id"]] = (key, now, g)
+            if "why" in g:
+                o["graspable"] = False
+                o["why_not"].append(g["why"])
+                continue
+            o["grasp"] = {k: [round(x, 1) for x in v] if isinstance(v, list) else
+                          round(v, 1) if isinstance(v, float) else v for k, v in g.items()}
+        self.grasp_cache = cache
 
     def choose(self):
         """The graspable object with the most free space around it; the current
@@ -345,9 +419,13 @@ class Sorter(Node):
                 shape = ("body r %.1f mm" % m["body_r"] if "body_r" in m else
                          "%.1f x %.1f mm, long side at %.0f deg" % (m["length"], m["width"],
                                                                     m["yaw_deg"]))
-                self.get_logger().info("next: %s #%d -> bin %s, at x %.1f y %.1f mm (top z %.0f), %s"
+                g = best["grasp"]
+                grasp = ("; grasp (%s) at x %.1f y %.1f z %.1f, jaws at %.0f deg, flange rz %.0f "
+                         "(wrist turn %.0f)" % (g["rule"], g["x"], g["y"], g["z"], g["jaw_deg"],
+                                                g["rz_deg"], g["wrist_turn_deg"]) if g else "")
+                self.get_logger().info("next: %s #%d -> bin %s, at x %.1f y %.1f mm (top z %.0f), %s%s"
                                        % (best["class"], best["id"], best["bin"], m["x"], m["y"],
-                                          m["z_top"], shape))
+                                          m["z_top"], shape, grasp))
             else:
                 self.get_logger().info("next: nothing graspable")
 
@@ -356,7 +434,9 @@ class Sorter(Node):
         stamped with the camera time of the last detections they include."""
         if self.header is None:
             return
+        self.geom = {}
         self.view = [self.evaluate(tr) for tr in self.tracks]
+        self.plan_grasps()
         self.choose()
         out = PerceptionTargets()
         out.header, self.header = self.header, None
@@ -374,6 +454,8 @@ class Sorter(Node):
                      "grasp_angle_deg": o["grasp_px"].get("angle_deg", 0.0)}
             if o["base_mm"]:
                 attrs.update({"base_" + k: v for k, v in o["base_mm"].items()})
+            if o["grasp"]:
+                attrs.update({"pick_" + k: o["grasp"][k] for k in ("x", "y", "z", "jaw_deg", "rz_deg")})
             t.attributes = [Attribute(type=k, value=float(v), confidence=1.0)
                             for k, v in attrs.items()]
             out.targets.append(t)

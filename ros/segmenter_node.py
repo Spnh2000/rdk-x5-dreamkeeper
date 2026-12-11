@@ -22,7 +22,7 @@ logs frame rate, step times, latency and the overlap: the share of decode time
 during which the BPU was busy with the next frame.
 
 Target per object: type = class, rois[0] = box, points[0] = outline (type
-"contour", simplified to 1 % of its perimeter), attributes conf, centre_x, centre_y, length_px, width_px,
+"contour", simplified to 1 % of its perimeter, the banana to 2 px), attributes conf, centre_x, centre_y, length_px, width_px,
 angle_deg (grasp across the short side), area_px, mean_y (mean brightness
 inside the mask, 0-255); cups also body_x, body_y,
 body_r (largest circle inside the mask: the mug body without its handle).
@@ -124,8 +124,10 @@ def describe(seg, d, geo):
     o = {"cls": d["cls"], "conf": d["conf"], "box": box,
          "contour": cv2.approxPolyDP(c, 1.5, True).reshape(-1, 2),          # browser view
          # published outline: 1 % of the perimeter, ~10-15 points per object;
-         # every point is a Python object to build and parse (~20 us each on the A55)
-         "outline": cv2.approxPolyDP(c, 0.01 * cv2.arcLength(c, True), True).reshape(-1, 2),
+         # every point is a Python object to build and parse (~20 us each on the A55).
+         # The banana gets 2 px: the sorter looks for its stalk in the outline.
+         "outline": cv2.approxPolyDP(c, 2.0 if d["cls"] == "banana" else
+                                     0.01 * cv2.arcLength(c, True), True).reshape(-1, 2),
          "rect": g["rect"], "centre": g["centre"], "length": g["length"],
          "width": g["width"], "angle": g["angle"], "area": g["area"],
          "mean_y": d.get("mean_y", -1.0)}

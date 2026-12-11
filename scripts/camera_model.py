@@ -127,6 +127,7 @@ class CameraModel:
           yaw_deg              direction of the long side in the base frame, 0-180
           circle [x, y, r]     largest circle inside the footprint (mug body)
           area                 mm^2
+          polygon              (N, 2) array, the footprint's outline (0.5 mm)
         """
         outline = np.asarray(outline, np.float64).reshape(-1, 2)
         if len(outline) < 3:
@@ -165,7 +166,8 @@ class CameraModel:
                 "width": float(min(np.linalg.norm(e1), np.linalg.norm(e2))),
                 "yaw_deg": float(math.degrees(math.atan2(long_e[1], long_e[0])) % 180.0),
                 "circle": [float(cx * res + lo[0]), float(cy * res + lo[1]), float(r * res)],
-                "area": float(area)}
+                "area": float(area),
+                "polygon": cv2.approxPolyDP(c, 1.0, True).reshape(-1, 2) * res + lo}
 
 
 def _self_test(calib_dir):

@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Grasp plans for the desk sorter: where the fingers go, which way they close
+and how deep, in the FR5 base frame (mm). Pure geometry, used by
+ros/sorter_node.py; nothing here talks to the arm.
+
+Gripper (Jodell EPG40-050): straight on the flange, the fingers open
+open_mm (30) and reach finger_len_mm (30) below the gripper body. Seen from
+above with the flange pointing down, they close sideways to the camera:
+along jaw_flange_deg in the flange frame (the camera sits at -135 deg).
+
+Rules (input: the object's footprint from camera_model.footprint):
+  rpi_case, rdkx5_case, ruler  "across": at the footprint centre, the jaws
+      across the long side, fingertips depth_mm below the top.
+  cup  "rim": one finger inside the mug, one outside, on the rim (mug body
+      circle less half the wall), the jaws radial, fingertips depth_mm below
+      the rim. Round the rim at least handle_keepout_deg away from the handle
+      (the footprint point farthest from the body centre); of the free
+      places, the one with the least wrist turn.
+  banana  "stem": the outline projected at the stalk height (stem_z_mm),
+      opened with a disc as wide as stem_max_mm: the largest piece the
+      opening removes is the stalk; on it, as near the body as the finger
+      pads stay clear of the banana.
+
+Clearance: each finger box (finger_t_mm along the jaws, finger_w_mm across,
+plus margin_mm) must not touch any object whose top is above the fingertips;
+the gripper body (a disc of body_r_mm, finger_len_mm above the fingertips)
+must not touch any object whose top reaches it. For the rim and the stem, the
+outer finger(s) are also checked against the object itself (handle, banana
+body). Objects the camera does not know (not one of the five classes) are not
+seen: keep other things away from the objects.
+
+Flange pose: fingertips + tcp_len_mm straight up, rx 180, ry 0, and rz so the
+jaws line up; of the two rz that do (the jaws are symmetric) the one nearer
+the current rz. Without tcp_len_mm (flange face to fingertips, not measured
+yet) no flange pose is given.
+
+    python3 grasp_plan.py          # self-test on a synthetic scene
+"""
+import functools
+import math
+
+import cv2
+import numpy as np
+
+PARAMS = {
+    "open_mm": 30.0, "finger_t_mm": 10.0, "finger_w_mm": 20.0, "finger_len_mm": 30.0,
+    "body_r_mm": 45.0, "margin_mm": 3.0, "cup_wall_mm": 5.0, "handle_keepout_deg": 60.0,
+    "stem_z_mm": 15.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0, "approach_mm": 80.0,
+    "jaw_flange_deg": -45.0, "tcp_len_mm": float("nan"),
+    "depth_mm": {"rpi_case": 20.0, "rdkx5_case": 20.0, "ruler": 17.0, "cup": 20.0},
+}
+RULE = {"rpi_case": "across", "rdkx5_case": "across", "ruler": "across", "cup": "rim",
+        "banana": "stem"}
+NARROW_SIDE_MM = {"rpi_case": 25.0, "rdkx5_case": 25.0, "ruler": 20.0}   # real, measured
+
+
+def unit(deg):
+    a = math.radians(deg)
+    return np.array([math.cos(a), math.sin(a)])
+
+
+def wrap(deg):
+    """Angle in (-180, 180]."""
+    return -((-deg + 180.0) % 360.0 - 180.0)
+
+
+def inside(poly, pts):
+    """Which points (M, 2) lie inside the polygon (N, 2), even-odd rule."""
+    poly = np.asarray(poly, float)
+    x, y = pts[:, :1], pts[:, 1:2]
+    x0, y0 = poly[:, 0], poly[:, 1]
+    x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
+    crosses = (y0 > y) != (y1 > y)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        xi = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
+    return ((crosses & (x < xi)).sum(axis=1) % 2) == 1
+
+
+def far(c, radius, poly):
+    """Is the polygon's bounding box farther than radius from c (quick reject)?"""
+    lo, hi = poly.min(0), poly.max(0)
+    return math.hypot(max(lo[0] - c[0], 0.0, c[0] - hi[0]),
+                      max(lo[1] - c[1], 0.0, c[1] - hi[1])) > radius
+
+
+@functools.lru_cache(maxsize=32)
+def _grid(half_u, half_v, n):
+    a, b = np.meshgrid(np.linspace(-half_u, half_u, n), np.linspace(-half_v, half_v, n))
+    return a.reshape(-1, 1), b.reshape(-1, 1)
+
+
+def box_hits(c, psi, half_u, half_v, poly, n=7):
+    """Does the box (centre c, half sides along psi and across it) overlap the polygon?"""
+    poly = np.asarray(poly, float)
+    if far(c, math.hypot(half_u, half_v), poly):
+        return False
+    u, v = unit(psi), unit(psi + 90.0)
+    a, b = _grid(half_u, half_v, n)
+    samples = c + a * u + b * v
+    corners = np.array([c + su * half_u * u + sv * half_v * v
+                        for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+    return bool(inside(poly, samples).any() or inside(corners, poly).any())
+
+
+def disc_hits(c, r, poly):
+    poly = np.asarray(poly, float)
+    if far(c, r, poly):
+        return False
+    if np.hypot(*(poly - c).T).min() <= r:
+        return True
+    ang = np.radians(np.arange(0, 360, 20))
+    ring = np.concatenate([[c], c + r * np.stack([np.cos(ang), np.sin(ang)], 1),
+                           c + r / 2 * np.stack([np.cos(ang), np.sin(ang)], 1)])
+    return bool(inside(poly, ring).any())
+
+
+def wrist(psi, p, current_rz):
+    """Flange rz that lines the jaws up with psi (base frame), nearest to current_rz."""
+    rz0 = wrap(psi + p["jaw_flange_deg"])
+    rz = min((rz0, wrap(rz0 + 180.0)), key=lambda a: abs(wrap(a - current_rz)))
+    return rz, abs(wrap(rz - current_rz))
+
+
+def fingers(g, psi, p):
+    off = p["open_mm"] / 2 + p["finger_t_mm"] / 2
+    u = unit(psi)
+    return g - off * u, g + off * u
+
+
+def blocked(g, psi, z, target, others, p, own_fingers=()):
+    """Why the grasp would touch something, or None."""
+    m = p["margin_mm"]
+    hu, hv = p["finger_t_mm"] / 2 + m, p["finger_w_mm"] / 2 + m
+    fs = fingers(g, psi, p)
+    body_z = z + p["finger_len_mm"]
+    if target["z_top"] > body_z - m:
+        return "too deep for the fingers"
+    for o in others:
+        if o["z_top"] > z - m and any(box_hits(f, psi, hu, hv, o["poly"]) for f in fs):
+            return "fingers would touch %s #%d" % (o["class"], o["id"])
+        if o["z_top"] > body_z - m and disc_hits(g, p["body_r_mm"] + m, o["poly"]):
+            return "gripper would touch %s #%d" % (o["class"], o["id"])
+    for i in own_fingers:
+        if box_hits(fs[i], psi, hu, hv, target["poly"]):
+            return "a finger would touch the %s itself" % target["class"]
+    return None
+
+
+def candidates_across(o, p):
+    psi = (o["yaw_deg"] + 90.0) % 180.0
+    return [(np.array([o["x"], o["y"]]), psi, o["z_top"] - p["depth_mm"][o["class"]])], (), None
+
+
+def candidates_rim(o, p):
+    cx, cy, r = o["circle"]
+    c = np.array([cx, cy])
+    poly = np.asarray(o["poly"], float)
+    d = np.hypot(*(poly - c).T)
+    handle = None
+    if d.max() > r + 8.0:                         # something sticks out of the body: the handle
+        hx, hy = poly[d.argmax()] - c
+        handle = math.degrees(math.atan2(hy, hx))
+    rg = r - p["cup_wall_mm"] / 2
+    # the inside finger (psi = phi: finger 0 inside, finger 1 outside) must fit in the
+    # mug; the same at every phi: its farthest corner from the mug's axis
+    near = abs(rg - p["open_mm"] / 2 - p["finger_t_mm"] / 2) + p["finger_t_mm"] / 2
+    if math.hypot(near, p["finger_w_mm"] / 2) > r - p["cup_wall_mm"]:
+        return [], (), "mug too narrow for a finger inside (body r %.0f mm)" % r
+    z = o["z_top"] - p["depth_mm"]["cup"]
+    out = [(c + rg * unit(phi), float(phi), z) for phi in range(0, 360, 15)
+           if handle is None or abs(wrap(phi - handle)) >= p["handle_keepout_deg"]]
+    return out, (1,), None
+
+
+def candidates_stem(o, p, table_z, res=1.0):
+    """Places along the banana's stalk: the outline at the stalk height, opened
+    with a disc as wide as stem_max_mm; what the opening removes is narrower
+    than that, and its largest piece is the stalk (the blossom end is
+    shorter). Along it, distance from the banana body: from where the finger
+    pads clear the body out to stem_tip_mm from the tip, every 2 mm."""
+    if o.get("stem_poly") is None:
+        return [], (0, 1), "no outline at the stalk height"
+    poly = np.asarray(o["stem_poly"], float)
+    r = int(p["stem_max_mm"] / 2 / res)
+    lo = poly.min(0) - (r + 4) * res
+    w, h = (np.ceil((poly.max(0) - lo) / res).astype(int) + r + 5).tolist()
+    img = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(img, [np.round((poly - lo) / res).astype(np.int32)], 255)
+    # opening with a disc of radius r by two distance transforms (a 45 px disc kernel
+    # took 150 ms on the A55): erode = farther than r from the edge, dilate back by r
+    core = np.where(cv2.distanceTransform(img, cv2.DIST_L2, 5) > r, 0, 255).astype(np.uint8)
+    body = np.where((cv2.distanceTransform(core, cv2.DIST_L2, 5) <= r) & (img > 0),
+                    255, 0).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.subtract(img, body))
+    if n < 2 or not body.any():
+        return [], (0, 1), "no stem: no part narrower than %.0f mm" % p["stem_max_mm"]
+    ys, xs = np.nonzero(labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA])))
+    d = cv2.distanceTransform(cv2.bitwise_not(body), cv2.DIST_L2, 5)[ys, xs] * res
+    pts = np.stack([xs, ys], 1) * res + lo
+    pad = p["finger_w_mm"] / 2 + p["margin_mm"]            # finger pad half-width along the stalk
+    if d.max() < pad + p["stem_tip_mm"]:
+        return [], (0, 1), "no stem: the narrow end is %.0f mm long, %.0f needed" % (
+            d.max(), pad + p["stem_tip_mm"])
+
+    def centre(at):
+        sel = np.abs(d - at) <= 1.0
+        return pts[sel].mean(0) if sel.sum() >= 3 else None
+
+    out = []
+    for at in np.arange(pad, d.max() - p["stem_tip_mm"] + 1e-9, 2.0):
+        c, a, b = centre(at), centre(max(at - 4.0, 1.0)), centre(min(at + 4.0, d.max() - 1.0))
+        if c is None or a is None or b is None or np.allclose(a, b):
+            continue
+        psi = (math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) + 90.0) % 180.0
+        out.append((c, psi, table_z + p["stem_z_mm"]))
+    return out, (0, 1), None if out else "no stem"
+
+
+def plan(target, others, p, table_z, current_rz):
+    """Grasp for target (dict: id, class, x, y, z_top, yaw_deg, poly; cups:
+    circle; banana: stem_poly), or {"rule", "why"} when there is none.
+    others: the other objects (id, class, z_top, poly)."""
+    rule = RULE.get(target["class"])
+    if rule == "across":
+        cands, own, why = candidates_across(target, p)
+    elif rule == "rim":
+        cands, own, why = candidates_rim(target, p)
+    elif rule == "stem":
+        cands, own, why = candidates_stem(target, p, table_z)
+    else:
+        return {"rule": None, "why": "no grasp rule for %s" % target["class"]}
+    if rule == "rim":                       # any place round the rim: least wrist turn first
+        cands = sorted(cands, key=lambda c: wrist(c[1], p, current_rz)[1])
+    first_block = None
+    for g, psi, z in cands:
+        block = blocked(g, psi, z, target, others, p, own)
+        if block is None:
+            rz, turn = wrist(psi, p, current_rz)
+            out = {"rule": rule, "x": float(g[0]), "y": float(g[1]), "z": float(z),
+                   "jaw_deg": float(psi % 180.0), "approach_z": float(z + p["approach_mm"]),
+                   "rz_deg": rz, "wrist_turn_deg": turn, "flange": None}
+            if target["class"] in NARROW_SIDE_MM:
+                out["jaw_gap_mm"] = (p["open_mm"] - NARROW_SIDE_MM[target["class"]]) / 2
+            if not math.isnan(p["tcp_len_mm"]):
+                out["flange"] = [out["x"], out["y"], out["z"] + p["tcp_len_mm"], 180.0, 0.0, rz]
+            return out
+        first_block = first_block or block
+    return {"rule": rule, "why": why or first_block or "no place to grasp"}
+
+
+# --- self-test -------------------------------------------------------------------
+def _rect(c, length, width, yaw):
+    u, v = unit(yaw), unit(yaw + 90.0)
+    return np.array([c + su * length / 2 * u + sv * width / 2 * v
+                     for su, sv in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+
+
+def _self_test():
+    p = dict(PARAMS, tcp_len_mm=200.0)
+    table = -5.7
+    ok = True
+
+    def check(name, cond, info):
+        nonlocal ok
+        ok &= bool(cond)
+        print("%-46s %s  %s" % (name, "ok  " if cond else "FAIL", info))
+
+    # a case standing on its edge, alone
+    case = {"id": 1, "class": "rpi_case", "x": -300.0, "y": 0.0, "z_top": table + 63,
+            "yaw_deg": 30.0, "poly": _rect(np.array([-300.0, 0.0]), 98, 25, 30)}
+    g = plan(case, [], p, table, 40.0)
+    check("case: centre, jaws across, 20 mm deep",
+          abs(g["x"] + 300) < 1e-6 and abs(g["jaw_deg"] - 120) < 1e-6
+          and abs(g["z"] - (table + 43)) < 1e-6, g)
+    check("case: flange rz lines the jaws up, nearest rz",
+          abs(wrap(g["rz_deg"] - g["jaw_deg"] - p["jaw_flange_deg"]) % 180) < 1e-6
+          and g["wrist_turn_deg"] <= 90 and abs(g["flange"][2] - (g["z"] + 200)) < 1e-6, g)
+    # a tall box right beside the case, along the jaw direction: a finger would hit it
+    nb = {"id": 2, "class": "cup", "z_top": table + 95,
+          "poly": _rect(np.array([-300.0, 0.0]) + 28 * unit(120), 60, 10, 30)}
+    g = plan(case, [nb], p, table, 40.0)
+    check("case: neighbour 28 mm away across -> blocked", "why" in g, g.get("why"))
+    nb["poly"] = _rect(np.array([-300.0, 0.0]) + 50 * unit(120), 60, 10, 30)
+    g = plan(case, [nb], p, table, 40.0)
+    check("case: same neighbour 50 mm away -> body hits", "why" in g and "gripper" in g["why"],
+          g.get("why"))
+    nb["poly"] = _rect(np.array([-300.0, 0.0]) + 60 * unit(120), 60, 10, 30)
+    g = plan(case, [nb], p, table, 40.0)
+    check("case: same neighbour 60 mm away -> free", "why" not in g, g.get("why", "free"))
+    nb["poly"] = _rect(np.array([-300.0, 0.0]) + 50 * unit(120), 60, 10, 30)
+    nb["z_top"] = table + 20                     # low neighbour: under the gripper body
+    g = plan(case, [nb], p, table, 40.0)
+    check("case: low neighbour 50 mm away -> free", "why" not in g, g.get("why", "free"))
+
+    # a mug (r 32) with its handle pointing +x
+    ang = np.radians(np.arange(0, 360, 10))
+    body = np.stack([-200 + 32 * np.cos(ang), -100 + 32 * np.sin(ang)], 1)
+    handle = _rect(np.array([-200 + 32 + 10.0, -100.0]), 24, 12, 0)
+    poly = cv2.convexHull(np.concatenate([body, handle]).astype(np.float32)).reshape(-1, 2)
+    mug = {"id": 3, "class": "cup", "x": -200.0, "y": -100.0, "z_top": table + 70,
+           "circle": [-200.0, -100.0, 32.0], "poly": poly, "yaw_deg": 0.0}
+    g = plan(mug, [], p, table, 0.0)
+    phi = math.degrees(math.atan2(g["y"] + 100, g["x"] + 200))
+    check("mug: on the rim, >= 60 deg from the handle",
+          abs(math.hypot(g["x"] + 200, g["y"] + 100) - 29.5) < 1e-6 and abs(wrap(phi)) >= 60, g)
+    check("mug: 20 mm below the rim", abs(g["z"] - (table + 50)) < 1e-6, g["z"])
+
+    # banana: curved body 38 mm wide, a 12 mm stalk 32 mm long at one end, a tapered tip
+    s = np.arange(-90, 91, 2.0)
+    width = np.clip(38 - np.maximum(0, np.abs(s) - 50) * 0.9, 9, None)
+    width[s > 58] = 12.0                                         # stalk at +s
+    centre = np.stack([s, 0.004 * s ** 2], 1)
+    rot = np.array([[math.cos(0.5), -math.sin(0.5)], [math.sin(0.5), math.cos(0.5)]])
+    left = (centre + np.stack([np.zeros_like(s), width / 2], 1)) @ rot.T + [-400, -50]
+    right = (centre - np.stack([np.zeros_like(s), width / 2], 1)) @ rot.T + [-400, -50]
+    bpoly = np.concatenate([left, right[::-1]])
+    banana = {"id": 4, "class": "banana", "x": -400.0, "y": -50.0, "z_top": table + 35,
+              "yaw_deg": 0.0, "poly": bpoly, "stem_poly": bpoly}
+    g = plan(banana, [], p, table, 0.0)
+    stalk_end = (np.array([[90.0, 0.004 * 90 ** 2]]) @ rot.T + [-400, -50])[0]
+    d = math.hypot(g["x"] - stalk_end[0], g["y"] - stalk_end[1]) if "x" in g else -1
+    check("banana: on the stalk end, fingertips 15 mm up",
+          "x" in g and d < 32 and abs(g["z"] - (table + 15)) < 1e-6,
+          g if "x" not in g else "%.1f mm from the stalk tip, jaws %.0f deg" % (d, g["jaw_deg"]))
+    at = np.linalg.solve(rot, np.array([g.get("x", 0), g.get("y", 0)]) - [-400, -50])[0]
+    tangent = math.degrees(0.5 + math.atan(2 * 0.004 * at))
+    check("banana: jaws across the stalk",
+          "x" in g and abs(wrap(2 * (g["jaw_deg"] - tangent - 90)) / 2) < 6,
+          "jaws %.0f, stalk direction %.0f" % (g.get("jaw_deg", -1), tangent))
+    print("self-test", "passed" if ok else "FAILED")
+    return ok
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if _self_test() else 1)
