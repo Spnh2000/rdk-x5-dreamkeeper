@@ -1,5 +1,5 @@
 {
-  "_doc": "Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down). Box widened 2026-12-14 (user approved) to cover the bins at y ~-500; bin walls 150 mm above the table (bins stand on the table).",
+  "_doc": "Speeds raised 2026-12-14 (operator: too slow at global 5 %; global speed 30 %): travel 30, lift/bin/approach 20, grasp 10. Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down). Box widened 2026-12-14 (user approved) to cover the bins at y ~-500; bin walls 150 mm above the table (bins stand on the table). Banana: dropped, not tipped (operator 2026-12-14): centred over bin B, turned onto its diagonal, straight down 50 mm, open.",
   "look_camera_height_mm": 333.0,
   "clearance_mm": 40.0,
   "extra_hang_mm": {
@@ -7,11 +7,11 @@
     "cup": 60.0
   },
   "speed_pct": {
-    "travel": 20.0,
-    "approach": 10.0,
-    "grasp": 5.0,
-    "lift": 10.0,
-    "bin": 10.0
+    "travel": 30.0,
+    "approach": 20.0,
+    "grasp": 10.0,
+    "lift": 20.0,
+    "bin": 20.0
   },
   "max_speed_pct": 30.0,
   "workspace": {
@@ -34,7 +34,10 @@
     "open_pct": 0,
     "close_pct": 100,
     "speed_pct": 50,
-    "force_pct": {"default": 50, "banana": 80},
+    "force_pct": {
+      "default": 50,
+      "banana": 80
+    },
     "max_time_ms": 3000,
     "holding_flag": 2
   },
@@ -55,5 +58,17 @@
       "flange": [-433.1, -498.5, 322.1, -176.7, 3.8, 86.7],
       "taught": "2026-12-14"
     }
+  },
+  "views": {
+    "2": {
+      "flange": [-269.6, -92.8, 358.8, 180.0, -0.0, 44.6],
+      "taught": "2026-12-14"
+    }
+  },
+  "placement_mode": {
+    "banana": "drop"
+  },
+  "drop_lower_mm": {
+    "banana": 50.0
   }
 }
