@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""FR5 bridge, DRY RUN: turns the sorter's next object into pick-and-place
+steps and checks them. NOTHING IS SENT TO THE ARM: this file has no motion,
+gripper, mode, enable, error-reset or configuration call. The controller is
+only asked to compute (inverse / forward kinematics, joint limits) through
+ReadOnlyController, which refuses every method not on its read-only list.
+
+In:   /sorter/status   the sorter's next object, its grasp plan, everything in view
+      /fr5/state       flange pose, joints, still (fr5_state_node.py)
+Out:  /fr5_bridge/plan JSON: the steps, their checks and the IK check (latched)
+
+A plan is made when the arm rests and the sorter's next object has a grasp,
+once per object and rest. Steps and checks: scripts/pick_plan.py. IK check,
+with the controller (when FR5_IP is set): every MoveL is sampled every
+ik_step_mm / ik_step_deg; each sample needs an IK solution next to the
+previous one (GetInverseKinRef), inside the joint soft limits by
+joint_margin_deg, with no joint jumping more than max_joint_step_deg between
+samples (a wrist flip near a singularity), and |J5| at least min_j5_deg.
+
+At start the IK is checked against the arm itself: forward kinematics of the
+current joints must give the flange pose the state stream reports. It runs
+only with tool 0 / a zero tool offset active (then the controller's tool pose
+is the flange pose).
+
+Parameters: workcell (config/workcell.json), status_topic, arm_topic,
+plan_topic, scripts_dir, calib_dir, ik (true), ik_step_mm (20), ik_step_deg (5),
+joint_margin_deg (3), max_joint_step_deg (15), min_j5_deg (5).
+"""
+import json
+import math
+import os
+import signal
+import socket
+import sys
+import time
+import xmlrpc.client
+
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import String
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+XMLRPC_PORT = 20003
+ARM_MAX_AGE_S = 1.0
+
+
+class ReadOnlyController:
+    """The controller's XML-RPC interface, limited to calls that only compute
+    or read. Anything else raises PermissionError before it is sent."""
+    READ_ONLY = frozenset({"GetInverseKin", "GetInverseKinRef", "GetInverseKinHasSolution",
+                           "GetForwardKin", "GetJointSoftLimitDeg", "GetGripperConfig"})
+
+    class _Transport(xmlrpc.client.Transport):
+        def __init__(self, timeout):
+            super().__init__()
+            self.timeout = timeout
+
+        def make_connection(self, host):
+            c = super().make_connection(host)
+            c.timeout = self.timeout
+            return c
+
+    def __init__(self, ip, timeout=2.0):
+        self.ip = ip
+        self._proxy = xmlrpc.client.ServerProxy("http://%s:%d" % (ip, XMLRPC_PORT),
+                                                transport=self._Transport(timeout))
+
+    def reachable(self):
+        try:
+            socket.create_connection((self.ip, XMLRPC_PORT), timeout=1.0).close()
+            return True
+        except OSError:
+            return False
+
+    def call(self, name, *args):
+        if name not in self.READ_ONLY:
+            raise PermissionError("%s is not a read-only call" % name)
+        return getattr(self._proxy, name)(*args)
+
+
+def rpy_interp(a, b, t):
+    """Pose between a and b (fraction t): position linear, rx/ry/rz along the
+    shorter way (the flange stays near pointing down)."""
+    out = [a[i] + (b[i] - a[i]) * t for i in range(3)]
+    for i in range(3, 6):
+        d = (b[i] - a[i] + 180.0) % 360.0 - 180.0
+        out.append((a[i] + d * t + 180.0) % 360.0 - 180.0)
+    return out
+
+
+class Bridge(Node):
+    def __init__(self):
+        super().__init__("fr5_bridge")
+        for name, default in (("workcell", os.path.join(os.path.dirname(HERE), "config",
+                                                        "workcell.json")),
+                              ("status_topic", "/sorter/status"), ("arm_topic", "/fr5/state"),
+                              ("plan_topic", "/fr5_bridge/plan"),
+                              ("scripts_dir", os.path.join(os.path.dirname(HERE), "scripts")),
+                              ("calib_dir", os.path.join(os.path.dirname(HERE), "config")),
+                              ("ik", True), ("ik_step_mm", 20.0), ("ik_step_deg", 5.0),
+                              ("joint_margin_deg", 3.0), ("max_joint_step_deg", 15.0),
+                              ("min_j5_deg", 5.0)):
+            self.declare_parameter(name, default)
+        self.p = {n: self.get_parameter(n).value for n in (
+            "ik_step_mm", "ik_step_deg", "joint_margin_deg", "max_joint_step_deg", "min_j5_deg")}
+        log = self.get_logger()
+        sys.path.insert(0, self.get_parameter("scripts_dir").value)
+        import pick_plan
+        from camera_model import CameraModel
+        self.pp = pick_plan
+        path = self.get_parameter("workcell").value
+        self.cell = pick_plan.load_cell(path if os.path.exists(path) else None)
+        self.X = CameraModel(self.get_parameter("calib_dir").value).X
+        taught = [k for k, v in self.cell["bins"].items() if v]
+        log.info("DRY RUN: plans and checks only, nothing is sent to the arm. Workcell %s; "
+                 "bins taught: %s; home %s; speeds %s %%, limit %.0f %%" % (
+                     path if os.path.exists(path) else "(defaults)", ", ".join(taught) or "none",
+                     "taught" if self.cell.get("home") else "not taught",
+                     self.cell["speed_pct"], self.cell["max_speed_pct"]))
+
+        self.ctl, self.limits, self.ik_ok = None, None, None
+        ip = os.environ.get("FR5_IP")
+        if self.get_parameter("ik").value and ip:
+            self.ctl = ReadOnlyController(ip)
+        else:
+            log.warning("no IK check (FR5_IP not set or ik:=false): reach and joint limits "
+                        "are not checked")
+        self.arm, self.arm_t, self.last_key = None, None, None
+        self.pub = self.create_publisher(String, self.get_parameter("plan_topic").value,
+                                         QoSProfile(depth=1,
+                                                    durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(String, self.get_parameter("arm_topic").value, self.on_arm, 10)
+        self.create_subscription(String, self.get_parameter("status_topic").value,
+                                 self.on_status, 10)
+
+    # --- controller (read-only) -------------------------------------------
+    def controller_ready(self):
+        """Joint limits, gripper configuration and the FK check, once."""
+        if self.ctl is None:
+            return False
+        if self.ik_ok is not None:
+            return self.ik_ok
+        log = self.get_logger()
+        if not self.ctl.reachable():
+            log.error("controller not reachable for the IK check (route: scripts/arm_route.sh)",
+                      throttle_duration_sec=30.0)
+            return False
+        a = self.arm
+        if a["tool"] != 0 and any(abs(v) > 1e-3 for v in a.get("tool_offset", [1.0])):
+            log.error("tool %d with a non-zero offset is active: the IK would not be the "
+                      "flange's; no IK check" % a["tool"])
+            self.ik_ok = False
+            return False
+        try:
+            r = self.ctl.call("GetJointSoftLimitDeg", 1)
+            if r[0] != 0:
+                raise RuntimeError("GetJointSoftLimitDeg error %s" % r[0])
+            v = [float(x) for x in r[1:13]]
+            # (min, max) per joint, either interleaved or all minima first: the one
+            # that holds the current joints
+            j = a["joints_deg"]
+            for lim in ([(v[2 * i], v[2 * i + 1]) for i in range(6)],
+                        [(v[i], v[i + 6]) for i in range(6)]):
+                if all(lo < x < hi for x, (lo, hi) in zip(j, lim)):
+                    self.limits = lim
+                    break
+            else:
+                raise RuntimeError("joint soft limits %s do not hold the current joints %s"
+                                   % (v, j))
+            r = self.ctl.call("GetForwardKin", [float(x) for x in a["joints_deg"]])
+            if r[0] != 0:
+                raise RuntimeError("GetForwardKin error %s" % r[0])
+            fk = [float(x) for x in r[1:7]]
+            d = math.dist(fk[:3], a["flange_pose"][:3])
+            g = self.ctl.call("GetGripperConfig")
+        except (OSError, RuntimeError, xmlrpc.client.Error) as e:
+            log.error("IK check unavailable: %s (the controller answers XML-RPC queries "
+                      "only without an active error)" % e, throttle_duration_sec=30.0)
+            return False
+        log.info("controller: joint soft limits %s deg; FK of the current joints is %.2f mm "
+                 "from the reported flange pose; gripper config %s" % (
+                     ", ".join("[%.0f, %.0f]" % l for l in self.limits), d, g))
+        self.ik_ok = d < 1.0
+        if not self.ik_ok:
+            log.error("FK and the reported flange pose differ by %.1f mm: frames do not match, "
+                      "no IK check" % d)
+        return self.ik_ok
+
+    def ik_check(self, steps, start_pose, start_joints):
+        """Samples every MoveL; adds "ik" to each and returns True if all pass."""
+        p, ok = self.p, True
+        ref, prev = [float(x) for x in start_joints], list(start_pose)
+        for s in steps:
+            if s["do"] != "MoveL":
+                continue
+            target = s["flange"]
+            dist = math.dist(prev[:3], target[:3])
+            ang = max(abs((target[i] - prev[i] + 180.0) % 360.0 - 180.0) for i in range(3, 6))
+            n = max(2, math.ceil(dist / p["ik_step_mm"]), math.ceil(ang / p["ik_step_deg"]))
+            r = {"samples": n, "max_step_deg": 0.0, "min_j5_deg": 180.0,
+                 "min_limit_margin_deg": 360.0, "problems": []}
+            for k in range(1, n + 1):
+                pose = rpy_interp(prev, target, k / n)
+                try:
+                    out = self.ctl.call("GetInverseKinRef", 0, [float(v) for v in pose], ref)
+                except (OSError, xmlrpc.client.Error) as e:
+                    r["problems"].append("IK call failed: %s" % e)
+                    break
+                if out[0] != 0:
+                    r["problems"].append("no IK solution at sample %d/%d (error %s)" % (k, n,
+                                                                                       out[0]))
+                    break
+                j = [float(v) for v in out[1:7]]
+                r["max_step_deg"] = max(r["max_step_deg"],
+                                        max(abs(a - b) for a, b in zip(j, ref)))
+                r["min_j5_deg"] = min(r["min_j5_deg"], abs(j[4]))
+                r["min_limit_margin_deg"] = min(r["min_limit_margin_deg"], min(
+                    min(v - lo, hi - v) for v, (lo, hi) in zip(j, self.limits)))
+                ref = j
+            if not r["problems"]:
+                if r["min_limit_margin_deg"] < p["joint_margin_deg"]:
+                    r["problems"].append("a joint within %.1f deg of its soft limit"
+                                         % r["min_limit_margin_deg"])
+                if r["max_step_deg"] > p["max_joint_step_deg"]:
+                    r["problems"].append("a joint jumps %.0f deg between samples (wrist flip?)"
+                                         % r["max_step_deg"])
+                if r["min_j5_deg"] < p["min_j5_deg"]:
+                    r["problems"].append("J5 at %.1f deg (wrist singularity)" % r["min_j5_deg"])
+            r["joints_deg"] = [round(v, 1) for v in ref]
+            for k in ("max_step_deg", "min_j5_deg", "min_limit_margin_deg"):
+                r[k] = round(r[k], 1)
+            s["ik"] = r
+            ok &= not r["problems"]
+            if r["problems"]:
+                break                 # the rest would start from a wrong reference
+            prev = target
+        return bool(ok)
+
+    # --- ROS ---------------------------------------------------------------
+    def on_arm(self, msg):
+        self.arm, self.arm_t = json.loads(msg.data), time.monotonic()
+
+    def on_status(self, msg):
+        st = json.loads(msg.data)
+        a = self.arm
+        if (a is None or time.monotonic() - self.arm_t > ARM_MAX_AGE_S or not a.get("fresh")
+                or not a.get("still")):
+            return
+        nxt = st.get("next")
+        if not nxt or not nxt.get("grasp") or not nxt.get("base_mm"):
+            return
+        key = (nxt["id"], nxt["class"], a.get("still_since_ns"))
+        if key == self.last_key:
+            return
+        self.last_key = key
+        cell_info = st.get("cell") or {}
+        table_z = cell_info.get("table_z_mm")
+        g = nxt["grasp"]
+        tcp = g["flange"][2] - g["z"]
+        if table_z is None:
+            self.get_logger().error("the sorter's status has no table height (old sorter?)",
+                                    throttle_duration_sec=30.0)
+            return
+        start = [float(v) for v in a["flange_pose"]]
+        steps, info = self.pp.sequence(nxt, g, st.get("objects", []), self.cell, table_z, tcp,
+                                       start, self.X)
+        ok = self.pp.check(steps, info, self.cell, table_z)
+        ik = None
+        if self.controller_ready():
+            ik = self.ik_check(steps, start, a["joints_deg"])
+        plan = {"dry_run": True, "object": {"id": nxt["id"], "class": nxt["class"],
+                                            "bin": nxt["bin"]},
+                "checks_ok": ok, "ik_ok": ik, "ok": bool(ok and ik), "info": info,
+                "tcp_length_mm": tcp, "table_z_mm": table_z, "start": start, "steps": steps}
+        self.pub.publish(String(data=json.dumps(plan)))
+        self.log_plan(plan)
+
+    def log_plan(self, plan):
+        o = plan["object"]
+        rows = ["plan for %s #%d -> bin %s (DRY RUN, nothing sent): %s" % (
+            o["class"], o["id"], o["bin"],
+            "all checks pass" if plan["ok"] else "NOT OK" + (
+                "" if plan["ik_ok"] is not None else " (no IK check)"))]
+        for i, s in enumerate(plan["steps"], 1):
+            if s["do"] == "MoveL":
+                f = s["flange"]
+                ik = s.get("ik")
+                ikt = ("" if ik is None else " | IK %s, J5 %.0f, step %.0f deg, limit margin "
+                       "%.0f deg" % ("ok" if not ik["problems"] else "; ".join(ik["problems"]),
+                                     ik["min_j5_deg"], ik["max_step_deg"],
+                                     ik["min_limit_margin_deg"]))
+                rows.append("%2d %-8s MoveL x %7.1f y %7.1f z %6.1f rz %6.1f | tips %6.1f | "
+                            "%2.0f %%%s%s" % (i, s["step"], f[0], f[1], f[2], f[5], s["tip_z"],
+                                             s["speed_pct"], ikt, "".join(
+                                                 " | " + p for p in s["problems"])))
+            else:
+                rows.append("%2d %-8s %-6s %s%s" % (i, s["step"], s["do"], s["why"], "".join(
+                    " | " + p for p in s.get("problems", []))))
+        self.get_logger().info("\n".join(rows))
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    signal.signal(signal.SIGINT, _interrupt)
+    signal.signal(signal.SIGTERM, _interrupt)
+    rclpy.init()
+    node = Bridge()
+    try:
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

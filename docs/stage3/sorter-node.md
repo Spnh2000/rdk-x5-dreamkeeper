@@ -65,7 +65,7 @@ bin.
 | drop | track not seen for 0.5 s | `lost_s` (0.5) |
 | not graspable | not stable; within 10 px of the image border; no position (no fresh arm pose, arm moving or in error, not calibrated); cases or ruler wider than their class limit (see Checks) | `border_px` (10), `max_width_mm` (cases 45, ruler 28) |
 | position | footprint on the table from the outline, the arm pose and the class height (see below) | `heights_mm`, `cup_dark_height_mm` (70), `cup_dark_max_y` (90), `board_thickness_mm` (5) |
-| grasp | where the fingers go, which way they close, how deep (see Grasp plans); no clear grasp -> not graspable | `tcp_length_mm`, `jaw_flange_deg` (-45), `finger_length_mm` (30), `finger_thickness_mm` (10), `finger_width_mm` (20), `gripper_body_r_mm` (45), `grasp_margin_mm` (3) |
+| grasp | where the fingers go, which way they close, how deep, and the flange pose (see Grasp plans); no clear grasp -> not graspable | `tcp_length_mm` (128.6), `gripper_open_mm` (40), `jaw_flange_deg` (-45), `finger_length_mm` (30), `finger_thickness_mm` (5), `finger_width_mm` (20), `gripper_body_r_mm` (30.5), `grasp_margin_mm` (3) |
 | next object | graspable object with the most free space around its box; ties go to the higher confidence. The current choice stays while it is graspable, unless another has 40 px more free space | `switch_margin_px` (40) |
 
 Bins: cup -> A, banana -> B, rpi_case and rdkx5_case -> C, ruler -> D.
@@ -148,14 +148,13 @@ the threshold of 90 is not yet checked against it.
 - **Width limits.** The standing Raspberry Pi case (25 mm) read 29-33 mm in
   every frame at a fixed pose (42 mm once, from the highest pose), while the
   ruler and the RDK X5 case read within 1-3 mm of their real width. With a
-  single limit of 28 mm (the 30 mm gripper less a margin) the case was never
+  single limit of 28 mm (the gripper then opened 30 mm) the case was never
   graspable. The check only has to tell how an object stands, so each class
   now has its own limit halfway between the side the gripper holds and the
   next side up: cases 45 mm (25 mm standing, 63-67 mm lying flat), ruler
   28 mm (20 mm lying flat, 34 mm on its side). The RDK X5 case lying flat
-  measured 67 mm and is still rejected. Grasping the case needs its position
-  to within about 2.5 mm (30 mm jaws on 25 mm), so the grasp will be planned
-  from a view straight above it at working height.
+  measured 67 mm and is still rejected. With the fingers opening 40 mm the
+  case has 7.5 mm of room per side, well above the 1-4 mm position spread.
 
 ### Arm state
 
@@ -203,10 +202,13 @@ base frame. Nothing is sent to the arm. The plan is in `/sorter/status`
 (`grasp`), in `/sorter/objects` (`pick_x`, `pick_y`, `pick_z`, `pick_jaw_deg`,
 `pick_rz_deg`) and in the "next" log line.
 
-The Jodell EPG40-050 sits straight on the flange. Its fingers open 30 mm and
-reach 30 mm below the gripper body. Seen from above with the flange pointing
-down, they close sideways to the camera: along -45° in the flange frame (the
-camera sits at -135°).
+The Jodell EPG40-050 sits straight on the flange (measured 2026-12-11): a
+35 x 50 x 85 mm box, fingertips 128.6 mm from the flange face (120 mm by
+ruler; 128.6 mm from the fingertip height with the arm, see Gripper check),
+fingers 5 mm thick that open 40 mm and reach about 30 mm below the box. Seen
+from above with the flange pointing down, the fingers close sideways to the
+camera: along -45° in the flange frame (the camera sits at -135°, 34 mm below
+the flange face, so 94 mm above the fingertips).
 
 | object | rule | where | jaws | fingertips |
 |---|---|---|---|---|
@@ -232,42 +234,58 @@ camera sits at -135°).
   at a slant, and no stalk was found.
 - **Clearance**, against every object the camera sees (objects not yet stable
   by their outline on the table, which covers their footprint):
-  - each finger (10 mm along the jaws, 20 mm across, plus 3 mm) must not touch
+  - each finger (5 mm along the jaws, 20 mm across, plus 3 mm) must not touch
     an object whose top is above the fingertips;
-  - the gripper body (a disc of 45 mm radius, 30 mm above the fingertips,
-    plus 3 mm) must not touch an object whose top reaches it;
+  - the gripper body (a disc of 30.5 mm radius, half the diagonal of its
+    35 x 50 mm section, so it does not matter which way the box is turned;
+    30 mm above the fingertips; plus 3 mm) must not touch an object whose top
+    reaches it;
+  - the camera (a disc of 25 mm radius round its calibrated position, its
+    lowest point taken 10 mm below the camera centre, plus 3 mm) must not
+    touch an object whose top reaches it. On the banana's stalk the camera
+    comes down to 91 mm above the table, about the white mug's height. Of
+    the two wrist angles that line the jaws up (180° apart, the camera on
+    opposite sides), the other one is used if the camera would touch
+    something;
   - the outer finger on the mug and both fingers on the stalk must not touch
     the handle or the banana body.
 
   An object without a clear grasp is not graspable (for example "fingers
   would touch rpi_case #2"). Things that are not one of the five classes are
   not seen: keep them away from the objects.
-- **Jaw gap.** The cases leave 2.5 mm per side (30 mm jaws, 25 mm case), the
-  ruler 5 mm.
+- **Jaw gap.** The cases leave 7.5 mm per side (40 mm jaws, 25 mm case), the
+  ruler 10 mm.
 - **Wrist.** The flange points straight down (rx 180°, ry 0°), rz = jaw
   direction - 45° or that + 180° (the jaws are symmetric), whichever is
   nearer the current rz. Checked with the calibration's pose convention: the
   jaws come out in the planned direction, the camera at 90° to them.
-- **Flange pose** = fingertips + the flange-to-fingertip length, straight up.
-  That length is not measured yet (`tcp_length_mm`), so no flange pose is
-  given. Tool 19 on the controller (x 130, y -130, z 140 mm, rx -4°, ry 60°,
+- **Flange pose** = fingertips + 128.6 mm straight up (`tcp_length_mm`),
+  rx 180°, ry 0°, rz as above; the approach starts 80 mm above the
+  fingertip position. Tool 19 on the controller (x 130, y -130, z 140 mm, rx -4°, ry 60°,
   rz -47°) does not fit a gripper straight on the flange and is not used. The
   state stream reports work object 1 as (100, 200, 300, 10°, 20°, 30°)
   although it reads as zero by number: the arm bridge will set its frames
   explicitly.
 
 Tests: `python3 scripts/grasp_plan.py` (synthetic scene: a standing case;
-neighbours 28, 50 and 60 mm away; a low neighbour; a mug with a handle; a
-curved banana with a 32 mm stalk). Live, 2026-12-11, flange at z 411 mm
-pointing down (the arm showed error [1, 32]; the plans were made by a copy of
-the sorter that ignores the error code, the pose being valid):
+neighbours 28, 38 and 60 mm away; a low neighbour; a mug with a handle; a
+curved banana with a 32 mm stalk; a white mug where the camera would be, then
+one on each side). The camera's position from the flange angle was checked
+against the full flange-camera transform of the calibration (difference
+below 1e-13 mm). With the real heights the camera clears everything: at the
+lowest grasp (banana stalk, fingertips 15 mm up) its lowest point is about
+99 mm above the table, the white mug is 95 mm; the test uses a taller mug.
+Live, 2026-12-11, flange at z 411 mm pointing down, the sorter's own plans
+(fingertips and flange in base mm; flange z with the 128.6 mm length):
 
-| object | grasp | jaws | wrist turn |
-|---|---|---|---|
-| dark mug | rim, 32 mm from the body centre, fingertips at z 44 | radial | 1° |
-| Raspberry Pi case | centre, fingertips at z 37 | 98°, across | 7° |
-| RDK X5 case | centre, fingertips at z 44 | 90°, across | 0° |
-| banana | on the stalk at (-345, -69), fingertips at z 9 | across the stalk | 23° |
+| object | grasp | fingertips | jaws | flange (x, y, z, rz) | wrist turn |
+|---|---|---|---|---|---|
+| dark mug #1 | rim | (-366.4, -158.1, 44.3) | radial, 90° | (-366.4, -158.1, 172.9, 45°) | 1° |
+| dark mug #4 | rim | (-240.5, -130.2, 44.3) | radial, 90° | (-240.5, -130.2, 172.9, 45°) | 1° |
+| Raspberry Pi case | across | (-371.2, 67.5, 37.3) | 92° | (-371.2, 67.5, 165.9, 47°) | 2° |
+| RDK X5 case | across | (-321.2, 21.1, 44.3) | 85° | (-321.2, 21.1, 172.9, 40°) | 6° |
+| ruler | across | (-357.6, 192.8, 11.3) | 63° | (-357.6, 192.8, 139.9, 18°) | 27° |
+| banana | stem | (-345.3, -68.7, 9.3) | 116°, across the stalk | (-345.3, -68.7, 137.9, 70°) | 25° |
 
 Time on the A55: planning all objects took 158 ms per cycle at first (the
 stalk search, an opening with a 45 px disc). Two distance transforms instead
@@ -275,6 +293,39 @@ of the disc, a 1 mm grid for the stalk and a quick check that skips objects
 far from the gripper brought it to 23 ms. A plan is reused for 0.5 s while
 the arm stays at rest (at once anew after it moved); the planning now costs
 about 7% of a core. The arm bridge will plan again just before it acts.
+
+With grasps, the sorter took 97% of a core (6 objects). Most of it was the
+footprints: every stable object's, 10 times a second, although nothing moves
+while the arm rests. They are now reused for 0.5 s while the arm stays at rest
+(at once anew after it moved or when a cup's height class changes), and the
+largest inscribed circle is computed for cups only: 61%.
+
+### Gripper check
+
+`scripts/check_grasp.py` compares a plan with the real gripper. It only
+reads: the operator moves the arm with the pendant. 2026-12-11, on the folded
+ruler (plan from the flange at z 411 mm):
+
+1. The open fingers lowered around the ruler with the pendant, lined up
+   across it by eye, a few mm above the table, touching nothing. Jaw
+   direction against the plan, three tries: -0.3°, -0.9°, +1.8°. The jaws
+   close along -45° in the flange frame, as assumed.
+2. At that rest (flange 144.8 mm, tilted 2.5°) the fingertips measured
+   22 mm above the table: the flange-to-fingertip length is 128.6 mm
+   (±1 mm per mm of the reading), not the 120 mm measured on the gripper
+   alone. `--tip-height` works it out.
+3. The wrist turned half a turn (-177°) and the fingers centred on the ruler
+   again. From the two rests: the gripper centre sits 0.7 mm from the flange
+   axis along its jaws, so it is on the axis. The ruler's centre line was
+   3.7 mm across from the plan's: the plan, made from 411 mm up, is a few mm
+   off, so the bridge should plan again from a closer view straight above
+   the object.
+
+```bash
+python3 scripts/check_grasp.py --plan=-357.6,192.8,11.3,63.4 --tip-height 22
+python3 scripts/check_grasp.py --plan=-357.6,192.8,11.3,63.4 \
+    --prior=-402.0,205.1,144.8,-179.5,-2.4,17.5 --half-turn
+```
 
 ## Why two processes
 
@@ -403,13 +454,17 @@ FR5_IP=<controller ip> ros2 launch ~/dreamkeeper/ros/sorter.launch.py
 #          arm:=false (no arm state: objects are found, but get no position)
 #          heights_mm:=cup:95,banana:35,rpi_case:63,rdkx5_case:70,ruler:34
 #          max_width_mm:=rpi_case:45,rdkx5_case:45,ruler:28
+#          bridge:=false (no arm bridge; it is a dry run, see arm-bridge.md)
 ```
 
 The calibration files are read from `~/dreamkeeper/config/`.
 
 - Browser view: `http://<board-ip>:8080/` (outlines, classes, frame rate,
   BPU and decode times, latency).
-- `ros2 topic echo /sorter/status` for the sorter's decision.
+- `ros2 topic echo /sorter/status` for the sorter's decision (it also
+  carries the table height and fingertip length for the bridge).
+- `ros2 topic echo /fr5_bridge/plan --once --full-length` for the arm
+  bridge's checked pick-and-place steps ([arm-bridge.md](arm-bridge.md)).
 - Stop with Ctrl+C, or from another shell with
   `~/dreamkeeper/scripts/stop_sorter.sh`. All nodes, the decode process
   included, exit cleanly and free `/dev/video8`.
@@ -417,15 +472,16 @@ The calibration files are read from `~/dreamkeeper/config/`.
 Only one program can open the camera: stop this pipeline before running
 `imx708_yolo.launch.py` or the test scripts.
 
-CPU with the arm state and positions (7 objects, 1080p): camera node 100%,
-decode process 80%, sorter 58%, BPU stage 25%, fr5_state 15%.
+CPU with the arm state, positions and grasps (6 objects, 1080p): camera node
+100%, decode process about 80%, sorter 61%, BPU stage 25%, fr5_state 15%.
 
 ## Not done yet
 
 - Check the dark/white cup brightness threshold (90) with the white mug on
   the table.
-- Measure the gripper: flange face to fingertips (`tcp_length_mm`), finger
-  size, gripper body; check the jaw direction with the fingers open around
-  an object.
-- The bridge to the FR5 and the safety supervisor. Arm motion will be added
-  only after a dry run and an explicit go, with someone at the e-stop.
+- Finger width (20 mm) and the camera's size are assumed. Plan grasps from
+  a closer view straight above the object (the high view was 3.7 mm off
+  across the ruler).
+- Arm bridge: the dry run (steps, checks, IK with the controller) is in
+  [arm-bridge.md](arm-bridge.md). Arm motion will be added only after that
+  dry run has been reviewed, with an explicit go and someone at the e-stop.

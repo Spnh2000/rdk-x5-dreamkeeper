@@ -1,0 +1,12 @@
+{
+  "_doc": "Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down).",
+  "look_camera_height_mm": 333.0,
+  "clearance_mm": 40.0,
+  "extra_hang_mm": {"banana": 180.0},
+  "speed_pct": {"travel": 20.0, "approach": 10.0, "grasp": 5.0, "lift": 10.0, "bin": 10.0},
+  "max_speed_pct": 30.0,
+  "workspace": {"x_mm": [-750.0, -100.0], "y_mm": [-450.0, 450.0], "flange_z_mm": [120.0, 600.0]},
+  "min_tip_above_table_mm": 5.0,
+  "home": null,
+  "bins": {"A": null, "B": null, "C": null, "D": null}
+}

@@ -118,14 +118,15 @@ class CameraModel:
         p = self.to_plane([[u, v], [u + 1, v], [u, v + 1]], flange_pose, z)
         return float((np.linalg.norm(p[1] - p[0]) + np.linalg.norm(p[2] - p[0])) / 2)
 
-    def footprint(self, outline, flange_pose, z_top, z_table, res=0.5):
+    def footprint(self, outline, flange_pose, z_top, z_table, res=0.5, circle=True):
         """Footprint of an upright object in the base frame from its image
         outline (N, 2 pixels), its top height and the table height (mm).
         Returns None if the projections do not overlap, else a dict:
           centre [x, y]        centre of the minimum-area rectangle
           length, width        its sides (mm)
           yaw_deg              direction of the long side in the base frame, 0-180
-          circle [x, y, r]     largest circle inside the footprint (mug body)
+          circle [x, y, r]     largest circle inside the footprint (mug body);
+                               None with circle=False (saves a distance transform)
           area                 mm^2
           polygon              (N, 2) array, the footprint's outline (0.5 mm)
         """
@@ -157,15 +158,17 @@ class CameraModel:
         box = cv2.boxPoints(rect) * res + lo
         e1, e2 = box[1] - box[0], box[2] - box[1]
         long_e = e1 if np.linalg.norm(e1) >= np.linalg.norm(e2) else e2
-        mask = np.zeros_like(both)
-        cv2.drawContours(mask, [c], -1, 255, -1)
-        dt = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
-        _, r, _, (cx, cy) = cv2.minMaxLoc(dt)
+        circ = None
+        if circle:
+            mask = np.zeros_like(both)
+            cv2.drawContours(mask, [c], -1, 255, -1)
+            _, r, _, (cx, cy) = cv2.minMaxLoc(cv2.distanceTransform(mask, cv2.DIST_L2, 5))
+            circ = [float(cx * res + lo[0]), float(cy * res + lo[1]), float(r * res)]
         return {"centre": (np.array(rect[0]) * res + lo).tolist(),
                 "length": float(max(np.linalg.norm(e1), np.linalg.norm(e2))),
                 "width": float(min(np.linalg.norm(e1), np.linalg.norm(e2))),
                 "yaw_deg": float(math.degrees(math.atan2(long_e[1], long_e[0])) % 180.0),
-                "circle": [float(cx * res + lo[0]), float(cy * res + lo[1]), float(r * res)],
+                "circle": circ,
                 "area": float(area),
                 "polygon": cv2.approxPolyDP(c, 1.0, True).reshape(-1, 2) * res + lo}
 

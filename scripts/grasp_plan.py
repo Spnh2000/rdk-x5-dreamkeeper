@@ -3,10 +3,13 @@
 and how deep, in the FR5 base frame (mm). Pure geometry, used by
 ros/sorter_node.py; nothing here talks to the arm.
 
-Gripper (Jodell EPG40-050): straight on the flange, the fingers open
-open_mm (30) and reach finger_len_mm (30) below the gripper body. Seen from
-above with the flange pointing down, they close sideways to the camera:
-along jaw_flange_deg in the flange frame (the camera sits at -135 deg).
+Gripper (Jodell EPG40-050, measured 2026-12-11): straight on the flange, a
+35 x 50 x 85 mm box, fingertips 128.6 mm from the flange face (tcp_len_mm,
+from the fingertip height with the arm; 120 mm by ruler);
+the fingers (5 mm thick) open 40 mm (open_mm) and reach finger_len_mm (30)
+below the body. Seen from above with the flange pointing down, they close
+sideways to the camera: along jaw_flange_deg in the flange frame (the camera
+sits at -135 deg, 34 mm below the flange face).
 
 Rules (input: the object's footprint from camera_model.footprint):
   rpi_case, rdkx5_case, ruler  "across": at the footprint centre, the jaws
@@ -23,16 +26,20 @@ Rules (input: the object's footprint from camera_model.footprint):
 
 Clearance: each finger box (finger_t_mm along the jaws, finger_w_mm across,
 plus margin_mm) must not touch any object whose top is above the fingertips;
-the gripper body (a disc of body_r_mm, finger_len_mm above the fingertips)
-must not touch any object whose top reaches it. For the rim and the stem, the
-outer finger(s) are also checked against the object itself (handle, banana
-body). Objects the camera does not know (not one of the five classes) are not
-seen: keep other things away from the objects.
+the gripper body (a disc of body_r_mm, half the diagonal of its 35 x 50 mm
+section, so any turn of the box is covered; finger_len_mm above the
+fingertips) must not touch any object whose top reaches it; the camera (a
+disc of cam_r_mm round its calibrated position, its lowest point
+cam_below_mm under the camera centre) must not touch any object whose top
+reaches it. For the rim and the stem, the outer finger(s) are also checked
+against the object itself (handle, banana body). Objects the camera does not
+know (not one of the five classes) are not seen: keep other things away from
+the objects.
 
 Flange pose: fingertips + tcp_len_mm straight up, rx 180, ry 0, and rz so the
-jaws line up; of the two rz that do (the jaws are symmetric) the one nearer
-the current rz. Without tcp_len_mm (flange face to fingertips, not measured
-yet) no flange pose is given.
+jaws line up. Two rz do (the jaws are symmetric; the camera ends up on
+opposite sides): the one nearer the current rz, the other if the camera
+would touch something.
 
     python3 grasp_plan.py          # self-test on a synthetic scene
 """
@@ -43,10 +50,12 @@ import cv2
 import numpy as np
 
 PARAMS = {
-    "open_mm": 30.0, "finger_t_mm": 10.0, "finger_w_mm": 20.0, "finger_len_mm": 30.0,
-    "body_r_mm": 45.0, "margin_mm": 3.0, "cup_wall_mm": 5.0, "handle_keepout_deg": 60.0,
-    "stem_z_mm": 15.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0, "approach_mm": 80.0,
-    "jaw_flange_deg": -45.0, "tcp_len_mm": float("nan"),
+    "open_mm": 40.0, "finger_t_mm": 5.0, "finger_w_mm": 20.0, "finger_len_mm": 30.0,
+    "body_r_mm": math.hypot(35.0, 50.0) / 2, "margin_mm": 3.0, "cup_wall_mm": 5.0,
+    "handle_keepout_deg": 60.0, "stem_z_mm": 15.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0,
+    "approach_mm": 80.0, "jaw_flange_deg": -45.0, "tcp_len_mm": 128.6,
+    # camera centre in the flange frame (calibration; the sorter passes its own), size
+    "cam_flange_mm": (-75.8, -75.9, 34.4), "cam_r_mm": 25.0, "cam_below_mm": 10.0,
     "depth_mm": {"rpi_case": 20.0, "rdkx5_case": 20.0, "ruler": 17.0, "cup": 20.0},
 }
 RULE = {"rpi_case": "across", "rdkx5_case": "across", "ruler": "across", "cup": "rim",
@@ -114,11 +123,20 @@ def disc_hits(c, r, poly):
     return bool(inside(poly, ring).any())
 
 
-def wrist(psi, p, current_rz):
-    """Flange rz that lines the jaws up with psi (base frame), nearest to current_rz."""
+def wrists(psi, p, current_rz):
+    """The two flange rz that line the jaws up with psi (base frame), the one
+    nearer current_rz first."""
     rz0 = wrap(psi + p["jaw_flange_deg"])
-    rz = min((rz0, wrap(rz0 + 180.0)), key=lambda a: abs(wrap(a - current_rz)))
-    return rz, abs(wrap(rz - current_rz))
+    return sorted((rz0, wrap(rz0 + 180.0)), key=lambda a: abs(wrap(a - current_rz)))
+
+
+def camera_at(g, z, rz, p):
+    """Camera centre (x, y) and its lowest point (z) with the fingertips at
+    (g, z) and the flange pointing down (rx 180, ry 0) at rz."""
+    cx, cy, cz = p["cam_flange_mm"]
+    a = math.radians(rz)                     # Rz(rz) Rx(180) applied to (cx, cy, cz)
+    return (g + [cx * math.cos(a) + cy * math.sin(a), cx * math.sin(a) - cy * math.cos(a)],
+            z + p["tcp_len_mm"] - cz - p["cam_below_mm"])
 
 
 def fingers(g, psi, p):
@@ -127,7 +145,7 @@ def fingers(g, psi, p):
     return g - off * u, g + off * u
 
 
-def blocked(g, psi, z, target, others, p, own_fingers=()):
+def blocked(g, psi, z, rz, target, others, p, own_fingers=()):
     """Why the grasp would touch something, or None."""
     m = p["margin_mm"]
     hu, hv = p["finger_t_mm"] / 2 + m, p["finger_w_mm"] / 2 + m
@@ -143,6 +161,11 @@ def blocked(g, psi, z, target, others, p, own_fingers=()):
     for i in own_fingers:
         if box_hits(fs[i], psi, hu, hv, target["poly"]):
             return "a finger would touch the %s itself" % target["class"]
+    if not math.isnan(p["tcp_len_mm"]):
+        cam, cam_z = camera_at(g, z, rz, p)
+        for o in [target] + list(others):
+            if o["z_top"] > cam_z - m and disc_hits(cam, p["cam_r_mm"] + m, o["poly"]):
+                return "camera would touch %s #%d" % (o["class"], o["id"])
     return None
 
 
@@ -229,16 +252,18 @@ def plan(target, others, p, table_z, current_rz):
         cands, own, why = candidates_stem(target, p, table_z)
     else:
         return {"rule": None, "why": "no grasp rule for %s" % target["class"]}
+    turn = lambda rz: abs(wrap(rz - current_rz))
+    tries = [(g, psi, z, rz) for g, psi, z in cands for rz in wrists(psi, p, current_rz)]
     if rule == "rim":                       # any place round the rim: least wrist turn first
-        cands = sorted(cands, key=lambda c: wrist(c[1], p, current_rz)[1])
+        tries.sort(key=lambda t: turn(t[3]))
     first_block = None
-    for g, psi, z in cands:
-        block = blocked(g, psi, z, target, others, p, own)
+    for g, psi, z, rz in tries:
+        block = blocked(g, psi, z, rz, target, others, p, own)
         if block is None:
-            rz, turn = wrist(psi, p, current_rz)
             out = {"rule": rule, "x": float(g[0]), "y": float(g[1]), "z": float(z),
                    "jaw_deg": float(psi % 180.0), "approach_z": float(z + p["approach_mm"]),
-                   "rz_deg": rz, "wrist_turn_deg": turn, "flange": None}
+                   "rz_deg": rz, "wrist_turn_deg": turn(rz), "open_mm": p["open_mm"],
+                   "flange": None}
             if target["class"] in NARROW_SIDE_MM:
                 out["jaw_gap_mm"] = (p["open_mm"] - NARROW_SIDE_MM[target["class"]]) / 2
             if not math.isnan(p["tcp_len_mm"]):
@@ -256,7 +281,7 @@ def _rect(c, length, width, yaw):
 
 
 def _self_test():
-    p = dict(PARAMS, tcp_len_mm=200.0)
+    p = dict(PARAMS)
     table = -5.7
     ok = True
 
@@ -274,23 +299,23 @@ def _self_test():
           and abs(g["z"] - (table + 43)) < 1e-6, g)
     check("case: flange rz lines the jaws up, nearest rz",
           abs(wrap(g["rz_deg"] - g["jaw_deg"] - p["jaw_flange_deg"]) % 180) < 1e-6
-          and g["wrist_turn_deg"] <= 90 and abs(g["flange"][2] - (g["z"] + 200)) < 1e-6, g)
+          and g["wrist_turn_deg"] <= 90 and abs(g["flange"][2] - (g["z"] + p["tcp_len_mm"])) < 1e-6, g)
     # a tall box right beside the case, along the jaw direction: a finger would hit it
     nb = {"id": 2, "class": "cup", "z_top": table + 95,
           "poly": _rect(np.array([-300.0, 0.0]) + 28 * unit(120), 60, 10, 30)}
     g = plan(case, [nb], p, table, 40.0)
     check("case: neighbour 28 mm away across -> blocked", "why" in g, g.get("why"))
-    nb["poly"] = _rect(np.array([-300.0, 0.0]) + 50 * unit(120), 60, 10, 30)
+    nb["poly"] = _rect(np.array([-300.0, 0.0]) + 38 * unit(120), 60, 10, 30)
     g = plan(case, [nb], p, table, 40.0)
-    check("case: same neighbour 50 mm away -> body hits", "why" in g and "gripper" in g["why"],
+    check("case: same neighbour 38 mm away -> body hits", "why" in g and "gripper" in g["why"],
           g.get("why"))
     nb["poly"] = _rect(np.array([-300.0, 0.0]) + 60 * unit(120), 60, 10, 30)
     g = plan(case, [nb], p, table, 40.0)
     check("case: same neighbour 60 mm away -> free", "why" not in g, g.get("why", "free"))
-    nb["poly"] = _rect(np.array([-300.0, 0.0]) + 50 * unit(120), 60, 10, 30)
+    nb["poly"] = _rect(np.array([-300.0, 0.0]) + 38 * unit(120), 60, 10, 30)
     nb["z_top"] = table + 20                     # low neighbour: under the gripper body
     g = plan(case, [nb], p, table, 40.0)
-    check("case: low neighbour 50 mm away -> free", "why" not in g, g.get("why", "free"))
+    check("case: low neighbour 38 mm away -> free", "why" not in g, g.get("why", "free"))
 
     # a mug (r 32) with its handle pointing +x
     ang = np.radians(np.arange(0, 360, 10))
@@ -327,6 +352,28 @@ def _self_test():
     check("banana: jaws across the stalk",
           "x" in g and abs(wrap(2 * (g["jaw_deg"] - tangent - 90)) / 2) < 6,
           "jaws %.0f, stalk direction %.0f" % (g.get("jaw_deg", -1), tangent))
+
+    # the camera, about 94 mm above the fingertips: the stalk grasp brings its lowest point
+    # to about 99 mm above the table, just over the white mug (95 mm). A mug 5 mm taller
+    # than that where the camera would be -> the other wrist turn; one on each side ->
+    # blocked
+    g0 = plan(banana, [], p, table, 0.0)
+    circle = np.radians(np.arange(0, 360, 20))
+    tall = camera_at(np.array([g0["x"], g0["y"]]), g0["z"], g0["rz_deg"], p)[1] + 5
+
+    def white_mug(c, i):
+        return {"id": i, "class": "cup", "z_top": tall,
+                "poly": np.stack([c[0] + 35 * np.cos(circle), c[1] + 35 * np.sin(circle)], 1)}
+    at = np.array([g0["x"], g0["y"]])
+    near = white_mug(camera_at(at, g0["z"], g0["rz_deg"], p)[0], 7)
+    g1 = plan(banana, [near], p, table, 0.0)
+    check("camera: tall mug under it -> other wrist turn",
+          "x" in g1 and abs(abs(wrap(g1["rz_deg"] - g0["rz_deg"])) - 180) < 1e-6,
+          "rz %.0f -> %s" % (g0["rz_deg"], g1.get("rz_deg", g1.get("why"))))
+    far = white_mug(camera_at(at, g0["z"], wrap(g0["rz_deg"] + 180), p)[0], 8)
+    g2 = plan(banana, [near, far], p, table, 0.0)
+    check("camera: tall mugs on both sides -> blocked",
+          "why" in g2 and "camera" in g2["why"], g2.get("why"))
     print("self-test", "passed" if ok else "FAILED")
     return ok
 

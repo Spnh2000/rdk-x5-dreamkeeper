@@ -39,7 +39,8 @@ which way they close and how deep, in the base frame: cases and ruler at the
 centre across the long side, cups on the rim away from the handle, the banana
 at its stalk; fingers and gripper body kept clear of every other object seen
 (objects not yet stable by their outline on the table). No grasp -> not
-graspable. The flange pose needs tcp_length_mm (flange to fingertips).
+graspable. The flange pose: fingertips + tcp_length_mm straight up; the
+camera (calibrated position on the flange) is kept clear too.
 
 Next object: the graspable one with the most free space around it (gap
 between image boxes). The current choice is kept while it stays graspable,
@@ -186,11 +187,14 @@ class Sorter(Node):
                               ("cup_dark_height_mm", 70.0), ("cup_dark_max_y", 90.0),
                               ("board_thickness_mm", BOARD_THICKNESS_MM),
                               ("table_z_mm", float("nan")),
-                              # gripper (scripts/grasp_plan.py); tcp_length_mm: flange face
-                              # to fingertips, not measured yet -> no flange pose
-                              ("tcp_length_mm", float("nan")), ("jaw_flange_deg", -45.0),
-                              ("finger_length_mm", 30.0), ("finger_thickness_mm", 10.0),
-                              ("finger_width_mm", 20.0), ("gripper_body_r_mm", 45.0),
+                              # gripper (scripts/grasp_plan.py), measured 2026-12-11: flange
+                              # face to fingertips 128.6 mm (checked with the arm), fingers
+                              # 5 mm thick open 40 mm, body a 35 x 50 x 85 mm box (radius:
+                              # half its section's diagonal)
+                              ("tcp_length_mm", 128.6), ("jaw_flange_deg", -45.0),
+                              ("gripper_open_mm", 40.0), ("finger_length_mm", 30.0),
+                              ("finger_thickness_mm", 5.0), ("finger_width_mm", 20.0),
+                              ("gripper_body_r_mm", round(math.hypot(35.0, 50.0) / 2, 1)),
                               ("grasp_margin_mm", 3.0)):
             self.declare_parameter(name, default)
         self.p = {n: self.get_parameter(n).value for n in (
@@ -211,9 +215,10 @@ class Sorter(Node):
             self.gp = grasp_plan
             self.grasp_p = dict(grasp_plan.PARAMS, **{k: self.get_parameter(n).value for k, n in (
                 ("tcp_len_mm", "tcp_length_mm"), ("jaw_flange_deg", "jaw_flange_deg"),
-                ("finger_len_mm", "finger_length_mm"), ("finger_t_mm", "finger_thickness_mm"),
-                ("finger_w_mm", "finger_width_mm"), ("body_r_mm", "gripper_body_r_mm"),
-                ("margin_mm", "grasp_margin_mm"))})
+                ("open_mm", "gripper_open_mm"), ("finger_len_mm", "finger_length_mm"),
+                ("finger_t_mm", "finger_thickness_mm"), ("finger_w_mm", "finger_width_mm"),
+                ("body_r_mm", "gripper_body_r_mm"), ("margin_mm", "grasp_margin_mm"))})
+            self.grasp_p["cam_flange_mm"] = tuple(float(v) for v in self.cam.X[:3, 3])
             tz = self.get_parameter("table_z_mm").value
             self.table_z = (self.cam.board_z - self.get_parameter("board_thickness_mm").value
                             if math.isnan(tz) else tz)
@@ -224,6 +229,10 @@ class Sorter(Node):
                          ", ".join("%s %.0f" % kv for kv in self.heights.items()),
                          self.cup_dark[1], self.cup_dark[0],
                          ", ".join("%s %.0f" % kv for kv in self.max_width.items())))
+            g = self.grasp_p
+            calib += ("; gripper opens %.0f mm, fingertips %.1f mm from the flange, fingers %.0f "
+                      "mm thick, body radius %.1f mm" % (g["open_mm"], g["tcp_len_mm"],
+                                                         g["finger_t_mm"], g["body_r_mm"]))
         except (OSError, KeyError, ValueError, ImportError) as e:
             calib = "NO camera calibration (%s): positions and grasp width not available" % e
 
@@ -231,6 +240,7 @@ class Sorter(Node):
         self.view, self.next_obj, self.last_next = [], None, None
         self.geom = {}                      # track id -> shape on the table, for grasp planning
         self.grasp_cache = {}               # track id -> (arm rest start, time, plan)
+        self.fp_cache = {}                  # track id -> ((arm rest start, height), time, base, geom)
         self.n_msgs, self.t_last_msg, self.t_rate = 0, None, time.monotonic()
         self.rate, self.header = 0.0, None
         self.arm, self.arm_t = None, None
@@ -307,7 +317,8 @@ class Sorter(Node):
         to self.geom for the grasp planner."""
         if h is None or len(det["outline"]) < 3:
             return None
-        fp = self.cam.footprint(det["outline"], pose, self.table_z + h, self.table_z)
+        fp = self.cam.footprint(det["outline"], pose, self.table_z + h, self.table_z,
+                                circle=cls == "cup")
         if fp is None:
             return None
         out = {"x": fp["centre"][0], "y": fp["centre"][1], "z_top": self.table_z + h,
@@ -337,7 +348,17 @@ class Sorter(Node):
         h = self.height(cls, tr)
         if pose is not None:
             if stable:
-                base = self.locate(tr.id, cls, d, pose, h)
+                # while the arm stays at rest a footprint is reused for GRASP_REUSE_S:
+                # computing all of them at 10 Hz took most of a core
+                key = (self.arm.get("still_since_ns"), h)
+                old = self.fp_cache.get(tr.id)
+                if old and old[0] == key and time.monotonic() - old[1] <= GRASP_REUSE_S:
+                    base = old[2]
+                    self.geom[tr.id] = old[3]
+                else:
+                    base = self.locate(tr.id, cls, d, pose, h)
+                    if base is not None:
+                        self.fp_cache[tr.id] = (key, time.monotonic(), base, self.geom[tr.id])
                 if base is None:
                     no_pos = "no footprint"
             if tr.id not in self.geom and h is not None and len(d["outline"]) >= 3:
@@ -435,6 +456,8 @@ class Sorter(Node):
         if self.header is None:
             return
         self.geom = {}
+        live = {tr.id for tr in self.tracks}
+        self.fp_cache = {i: v for i, v in self.fp_cache.items() if i in live}
         self.view = [self.evaluate(tr) for tr in self.tracks]
         self.plan_grasps()
         self.choose()
@@ -467,8 +490,11 @@ class Sorter(Node):
         self.n_msgs, self.t_rate = 0, now
         live = self.t_last_msg is not None and now - self.t_last_msg <= 1.0
         a = self.arm if self.arm_t is not None and now - self.arm_t <= ARM_MAX_AGE_S else None
+        g = getattr(self, "grasp_p", None)
         status = {"state": "dry run" if live else "waiting for detections",
                   "detections_hz": round(self.rate, 1),
+                  "cell": {"table_z_mm": self.table_z,
+                           "tcp_length_mm": g["tcp_len_mm"] if g else None},
                   "arm": None if a is None else {k: a[k] for k in (
                       "fresh", "still", "error", "flange_pose")},
                   "objects": self.view if live else [],

@@ -139,8 +139,8 @@ detected corners:
 At the working height (camera about 333 mm above the table), one pixel is
 about 0.32 mm at the image centre.
 
-The gripper opens 30 mm, and the narrow objects are 20-25 mm wide, so it
-has 2.5-5 mm of room on each side. A 0.5 mm position error is well inside
+The gripper opens 40 mm, and the narrow objects are 20-25 mm wide, so it
+has 7.5-10 mm of room on each side. A 0.5 mm position error is well inside
 that.
 
 ## Limits
