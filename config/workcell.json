@@ -29,12 +29,12 @@
     "taught": "2026-12-14"
   },
   "gripper": {
-    "_doc": "Jodell gripper number 3 on the controller. 0 % = OPEN (40 mm), 100 % = CLOSED (as on a Robotiq gripper; 2026-12-14). Done flag 3 = at the position, nothing held; 2 = stopped on an object while closing.",
+    "_doc": "Jodell gripper number 3 on the controller. 0 % = OPEN (40 mm), 100 % = CLOSED (as on a Robotiq gripper; 2026-12-14). Done flag 3 = at the position, nothing held; 2 = stopped on an object while closing. Banana force 80 % (operator, 2026-12-14: at 30 % it slipped out by the stalk while lifted).",
     "index": 3,
     "open_pct": 0,
     "close_pct": 100,
     "speed_pct": 50,
-    "force_pct": {"default": 50, "banana": 30},
+    "force_pct": {"default": 50, "banana": 80},
     "max_time_ms": 3000,
     "holding_flag": 2
   },

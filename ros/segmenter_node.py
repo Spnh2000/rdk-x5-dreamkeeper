@@ -30,7 +30,10 @@ body_r (largest circle inside the mask: the mug body without its handle).
 Parameters: model, classes (sorter), conf (0.5), iou (0.5), image_topic
 (/image_yolo), det_topic (/perception/detections), camera_width and
 camera_height (frame size imx708_cam letterboxes, 1920x1080), view_port (8080,
-browser view with outlines, 0 = off), seg_dir (folder with test_seg_offline.py
+browser view with outlines, 0 = off; the same JPEG also goes to view_topic,
+/sorter/view/compressed, sensor_msgs/CompressedImage 960x540 at view_hz 5, for
+RViz: a raw 640x360 image cost the decode process enough to reach only 1.4 Hz),
+seg_dir (folder with test_seg_offline.py
 and test_seg_live.py; default ../scripts).
 
 Run on the RDK X5 (normally via sorter.launch.py):
@@ -184,8 +187,26 @@ class Decoder:
             import test_seg_live as live
             self.live = live
             self.viewer = live.Viewer(cfg.view_port, self.geo, self.geo.scale)
+            from sensor_msgs.msg import CompressedImage
+            self.CompressedImage = CompressedImage
+            self.pub_view = self.node.create_publisher(CompressedImage, cfg.view_topic, 2)
+            self.t_view = 0.0
+            self.viewer.on_frame = self.publish_view
         self.win = collections.defaultdict(list)
         self.t_report, self.counts0 = time.monotonic(), None
+
+    def publish_view(self, jpg):
+        """The browser view's JPEG (with outlines) as a ROS CompressedImage, view_hz."""
+        now = time.monotonic()
+        if now - self.t_view < 1.0 / self.cfg.view_hz or not self.pub_view.get_subscription_count():
+            return
+        self.t_view = now
+        msg = self.CompressedImage()
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.frame_id = "camera"
+        msg.format = "jpeg"
+        msg.data = jpg.tobytes()
+        self.pub_view.publish(msg)
 
     def handle(self, slot, meta):
         d0 = time.monotonic()
@@ -320,7 +341,8 @@ class Segmenter:
                               ("image_topic", "/image_yolo"),
                               ("det_topic", "/perception/detections"),
                               ("camera_width", 1920), ("camera_height", 1080),
-                              ("view_port", 8080),
+                              ("view_port", 8080), ("view_topic", "/sorter/view/compressed"),
+                              ("view_hz", 5.0),
                               ("seg_dir", os.path.join(os.path.dirname(HERE), "scripts"))):
             node.declare_parameter(name, default)
         p = lambda n: node.get_parameter(n).value  # noqa: E731
@@ -343,7 +365,7 @@ class Segmenter:
             seg_dir=p("seg_dir"), names=seg.names, conf=p("conf"), iou=p("iou"),
             geo=geometry(p("camera_width"), p("camera_height"), seg.SIZE), layout=layout,
             scales=scales, shm_names=[s.name for s in self.shms], det_topic=p("det_topic"),
-            view_port=p("view_port"))
+            view_port=p("view_port"), view_topic=p("view_topic"), view_hz=p("view_hz"))
         ctx = mp.get_context("spawn")
         self.tasks, self.free = ctx.Queue(), ctx.Queue()
         for i in range(SLOTS):

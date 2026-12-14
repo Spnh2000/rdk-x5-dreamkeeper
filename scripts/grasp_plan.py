@@ -24,8 +24,9 @@ Rules (input: the object's footprint from camera_model.footprint):
       (The older "rim" rule, one finger inside the mug, is still here.)
   banana  "stem": the outline projected at the stalk height (stem_z_mm),
       opened with a disc as wide as stem_max_mm: the largest piece the
-      opening removes is the stalk; on it, as near the body as the finger
-      pads stay clear of the banana.
+      opening removes is the stalk; on it, at its free end (stem_tip_mm from
+      the tip; operator's choice 2026-12-14, after a grasp near the body let
+      the banana twist out), places nearer the body after that.
 
 Clearance: each finger box (finger_t_mm along the jaws, finger_w_mm across,
 plus margin_mm) must not touch any object whose top is above the fingertips;
@@ -63,7 +64,7 @@ PARAMS = {
     "open_mm": 40.0, "finger_t_mm": 5.0, "finger_w_mm": 20.0, "finger_len_mm": 30.0,
     "body_r_mm": math.hypot(35.0, 50.0) / 2, "margin_mm": 3.0, "cup_wall_mm": 5.0,
     "handle_keepout_deg": 60.0, "handle_min_mm": 8.0, "handle_in_mm": (5.0, 7.0, 9.0, 11.0),
-    "stem_z_mm": 15.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0,
+    "stem_z_mm": 14.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0,   # 15 -> 14 (operator)
     "approach_mm": 80.0, "jaw_flange_deg": -45.0, "tcp_len_mm": 128.6,
     # camera centre in the flange frame (calibration; the sorter passes its own), size
     "cam_flange_mm": (-75.8, -75.9, 34.4), "cam_r_mm": 25.0, "cam_below_mm": 10.0,
@@ -282,6 +283,7 @@ def candidates_stem(o, p, table_z, res=1.0):
             continue
         psi = (math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) + 90.0) % 180.0
         out.append((c, psi, table_z + p["stem_z_mm"]))
+    out.reverse()                                   # the stalk's free end first
     return out, (0, 1), None if out else "no stem"
 
 
@@ -324,6 +326,11 @@ def plan(target, others, p, table_z, current_rz):
             if not math.isnan(p["tcp_len_mm"]):
                 out["flange"] = [out["x"], out["y"], out["z"] + p["tcp_len_mm"], 180.0, 0.0, rz]
             out["obj"] = extent(target["poly"], g)
+            # the jaws are symmetric: the other wrist turn grips the same way; offered
+            # to the arm bridge when the controller's IK refuses this one
+            rz2 = wrap(rz + 180.0)
+            out["rz_alt"] = rz2 if blocked(g, psi, z, rz2, target, others, p, own) is None \
+                else None
             return out
         first_block = first_block or block
     return {"rule": rule, "why": why or first_block or "no place to grasp"}
@@ -437,8 +444,8 @@ def _self_test():
     g = plan(banana, [], p, table, 0.0)
     stalk_end = (np.array([[90.0, 0.004 * 90 ** 2]]) @ rot.T + [-400, -50])[0]
     d = math.hypot(g["x"] - stalk_end[0], g["y"] - stalk_end[1]) if "x" in g else -1
-    check("banana: on the stalk end, fingertips 15 mm up",
-          "x" in g and d < 32 and abs(g["z"] - (table + 15)) < 1e-6,
+    check("banana: at the stalk's free end (8-12 mm from it), fingertips 14 mm up",
+          "x" in g and 6 <= d <= 12 and abs(g["z"] - (table + 14)) < 1e-6,
           g if "x" not in g else "%.1f mm from the stalk tip, jaws %.0f deg" % (d, g["jaw_deg"]))
     at = np.linalg.solve(rot, np.array([g.get("x", 0), g.get("y", 0)]) - [-400, -50])[0]
     tangent = math.degrees(0.5 + math.atan(2 * 0.004 * at))

@@ -29,6 +29,9 @@ motion and a final value. After "open" the fingers must read open, and
 stopped short of closed (or the done flag says so); fully closed = missed ->
 open, straight back up, stop.
 
+While an object is carried, the watchdog also stops the arm when the
+fingers close fully or the gripper reports the object dropped (fault 3).
+
 Any stop: StopMotion, the lock cleared, the gripper left as it is (an object
 in the fingers is not dropped), exit code 1.
 
@@ -313,6 +316,12 @@ class Runner(Node):
                 reason = "tool %.0f mm/s, limit %.0f" % (speed, limit)
             if reason is None and seg_dist(f, start, target) > 15.0:
                 reason = "flange %.0f mm off the straight path" % seg_dist(f, start, target)
+            gs = a.get("gripper") or {}
+            if reason is None and s.get("carry") and self.args.move and (
+                    gs.get("position_pct", 0) >= CLOSE_PCT - 3 or gs.get("fault") == 3):
+                # 2026-12-14: a banana slipped out of the fingers while it was lifted
+                reason = "the object dropped out of the gripper (fingers at %s %%, fault %s)" % (
+                    gs.get("position_pct"), gs.get("fault"))
             tip_z = tip_of(f, tcp)[2]
             if reason is None and tip_z < table_z + 3.0:
                 reason = "fingertips %.0f mm above the table" % (tip_z - table_z)
@@ -618,7 +627,105 @@ class Runner(Node):
             self.movel(s_, tool, user)
         self.say("done")
 
+    def run_tilt_release(self):
+        """Holding an object over a bin, flange pointing down: tip it 90 deg about
+        the jaw axis (fingertips held; the end away from the camera goes down, so
+        the camera ends above the flange), lower --tilt-release mm, open, back up,
+        tip back, home. All checked before the first move (work cell, IK)."""
+        ok, tool, user = self.readiness(need_plan=False)
+        sys.path.insert(0, HERE)
+        import numpy as np
+        import pick_plan as pp
+        import grasp_plan as gp
+        from camera_model import CameraModel
+        spec = importlib.util.spec_from_file_location(
+            "fr5_bridge_node", os.path.join(os.path.dirname(HERE), "ros", "fr5_bridge_node.py"))
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        cell = pp.load_cell(self.args.workcell)
+        X = CameraModel(os.path.join(os.path.dirname(HERE), "config")).X
+        t0 = time.monotonic()
+        while self.status is None and time.monotonic() - t0 < 5.0:
+            self.spin(0.1)
+        st = self.status
+        if not st or (st.get("cell") or {}).get("table_z_mm") is None:
+            raise Stop("no sorter status (table height, fingertip length)")
+        self.table_z, self.tcp = st["cell"]["table_z_mm"], st["cell"]["tcp_length_mm"]
+        a = self.state()
+        f0 = [float(v) for v in a["flange_pose"]]
+        R0 = pp.Rrpy(*f0[3:])
+        if math.degrees(math.acos(max(-1.0, min(1.0, -R0[2, 2])))) > 5.0:
+            raise Stop("the flange does not point down")
+        P = np.array(f0[:3]) + R0 @ [0.0, 0.0, self.tcp]
+        jf = math.radians(gp.PARAMS["jaw_flange_deg"])
+        j = R0 @ [math.cos(jf), math.sin(jf), 0.0]
+        perp = R0 @ [-math.sin(jf), math.cos(jf), 0.0]
+        cam_side = 1.0 if (R0 @ X[:3, 3]) @ perp > 0 else -1.0
+        u = -cam_side * perp                              # this end goes down
+        phi = max((90.0, -90.0), key=lambda ang: -(pp.rot(j, ang) @ u)[2])
+        n = 9
+        Rs = [pp.rot(j, phi * k / n) @ R0 for k in range(n + 1)]
+        drop = float(self.args.tilt_release)
+        g = cell["gripper"]
+
+        def mv(name, tip, R, carry, why, speed=10.0):
+            F = np.asarray(tip, float) - R @ [0.0, 0.0, self.tcp]
+            return {"step": name, "do": "MoveL", "carry": carry, "speed_pct": speed,
+                    "flange": [float(v) for v in F] + [float(v) for v in pp.rpy(R)],
+                    "tip": [float(v) for v in tip], "tip_z": float(tip[2]), "why": why}
+        steps = [mv("tilt %d/%d" % (k, n), P, Rs[k], True, "tipping %.0f deg, fingertips held"
+                    % (phi * k / n)) for k in range(1, n + 1)]
+        low = P - [0.0, 0.0, drop]
+        steps.append(mv("lower", low, Rs[n], True, "down %.0f mm, hanging into the bin" % drop))
+        steps.append({"step": "release", "do": "gripper", "why": "open",
+                      "gripper": {"index": g["index"], "pos_pct": g["open_pct"],
+                                  "speed_pct": g["speed_pct"], "force_pct": 50,
+                                  "max_time_ms": g["max_time_ms"], "expect": "open"}})
+        steps.append(mv("up", P, Rs[n], False, "back up %.0f mm" % drop))
+        steps += [mv("untilt %d/%d" % (n - k, n), P, Rs[k], False, "tipping back")
+                  for k in range(n - 1, -1, -1)]
+        home = [float(v) for v in cell["home"]["flange"]]
+        steps.append({"step": "home", "do": "MoveL", "flange": home, "carry": False,
+                      "tip": [home[0], home[1], home[2] - self.tcp], "tip_z": home[2] - self.tcp,
+                      "speed_pct": cell["speed_pct"]["travel"], "why": "taught home pose"})
+        cam_up = (Rs[n] @ X[:3, 3])[2]
+        top = self.table_z + (cell.get("bin_wall_top_mm") or 0.0)
+        ok_checks = pp.check(steps, {"top_all_z": top, "top_others_z": top, "hang_mm": 0.0},
+                             cell, self.table_z) and cam_up > 50.0
+        ctl = bridge.ReadOnlyController(self.ip)
+        limits = bridge.read_limits(ctl, a["joints_deg"])
+        ok_ik = bridge.ik_check(ctl, limits, bridge.IK_DEFAULTS, steps, f0, a["joints_deg"])
+        self.say("\ntilt-release: fingertips %.0f mm above the table, lowered to %.0f; camera "
+                 "%.0f mm above the flange when tipped" % (P[2] - self.table_z,
+                                                          low[2] - self.table_z, cam_up))
+        for s_ in steps:
+            ik = s_.get("ik") or {}
+            if s_["do"] == "MoveL":
+                self.say("  %-11s flange %s | IK %s%s" % (
+                    s_["step"], [round(v, 1) for v in s_["flange"]],
+                    "ok" if ik and not ik.get("problems") else ik.get("problems", "not checked"),
+                    "".join(" | " + q for q in s_.get("problems", []))))
+            else:
+                self.say("  %-11s %s" % (s_["step"], s_["why"]))
+        if not (ok_checks and ok_ik):
+            raise Stop("tilt-release did not pass its checks")
+        if self.args.move:
+            if not ok:
+                raise Stop("not ready")
+            self.countdown()
+        elif not ok:
+            self.say("NOT READY: showing the commands anyway")
+        for s_ in steps:
+            self.say("%-11s %s" % (s_["step"], s_["why"]))
+            if s_["do"] == "MoveL":
+                self.movel(s_, tool, user)
+            else:
+                self.gripper(s_)
+        self.say("done")
+
     def run(self):
+        if self.args.tilt_release is not None:
+            return self.run_tilt_release()
         if self.args.recover:
             return self.run_recover()
         if self.args.up:
@@ -696,6 +803,9 @@ def main():
     ap.add_argument("--cls", help="pick an object of this class (else the sorter's next one)")
     ap.add_argument("--home", action="store_true", help="only move to the taught home pose")
     ap.add_argument("--up", type=float, help="only move straight up by this many mm")
+    ap.add_argument("--tilt-release", type=float,
+                    help="holding an object over a bin: tip it, lower this many mm, open, back "
+                    "up, tip back, home")
     ap.add_argument("--recover", type=float,
                     help="from a tipped pose: straight up this many mm, back to pointing "
                     "down about the fingertips, then home")

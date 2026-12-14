@@ -95,6 +95,7 @@ class Viewer:
 
     def __init__(self, port, lb, scale):
         self.lb, self.scale = lb, scale
+        self.on_frame = None                    # called with each picture (JPEG bytes)
         self.slot, self.slot_lock = None, threading.Lock()
         self.jpg, self.cond = None, threading.Condition()
         threading.Thread(target=self._render, daemon=True).start()
@@ -145,6 +146,8 @@ class Viewer:
             draw(bgr, objs, self.scale * 1.5)
             cv2.putText(bgr, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             ok, jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            if ok and self.on_frame is not None:   # e.g. a ROS image for RViz
+                self.on_frame(jpg)
             if ok:
                 with self.cond:
                     self.jpg = jpg.tobytes()

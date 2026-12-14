@@ -80,6 +80,28 @@ calibrated at (0.46 mm mean error). In the first pick the grasp moved 1.5 to
 Straight-down moves only enter the column the grasp planner already checked
 for fingers, gripper body and camera.
 
+## When the IK refuses a move
+
+Some moves have free choices that do not matter for the task. When the
+controller's IK refuses one, the bridge looks at the first refused move and
+varies the matching choice, one at a time (up to 24 plans, about 1 s each):
+
+| refused move | varied |
+|---|---|
+| side view | its direction round the object: 0, ±45, ±90, ±135, 180°; last: no side view (the height then stays the class height) |
+| look | the look pose's wrist turn: 0, 180, ±90° (it only needs the camera above the object; the wrist turns back on the way to "above") |
+| above, down, lift (or look after its turns) | the other wrist turn of the same grasp (the jaws are symmetric; the grasp planner gives it as `rz_alt` when the camera stays clear there) |
+| to bin, lower, up, home | the object turned 180° at the bin (flat or on the diagonal, either way fits; for "home" the wrist then ends nearer the home pose's turn) |
+| tilt, untilt | the hanging end's direction: 0, ±30, ±60° from the robot's |
+
+Checked 2026-12-14 against the controller, for every graspable object in the
+scene, starting from home and from straight above each object (where a side
+view is needed), also with each grasp's other wrist turn to push toward the
+joint limits: every side view found a reachable direction; a failing "home"
+move was fixed by the 180° bin turn. One banana stayed not pickable: its grasp
+with the camera away from its body needs a half wrist turn from home that the
+IK refuses, and with the other turn it cannot be tipped in body-down.
+
 ## Checks
 
 Every step has to pass:
@@ -312,6 +334,34 @@ bin C.
    - lift, to bin A, lower 111 mm, release (open, done flag 3), up, home:
      no error
 
+9. **Banana by its stalk** (193 mm long as measured from home), pause
+   planned over bin B:
+   - the grasp moved 6.8 mm with the closer view; open, down to 15 mm above
+     the table, close stopped at 76 % with done flag 2 (holding), force 30 %
+   - during the lift the banana slipped out of the fingers: held only at the
+     stalk end, the body hangs off it as a lever. The operator called stop;
+     StopMotion, the arm stood still above the grasp point.
+   - the watchdog did not watch the gripper during moves: it now stops the
+     arm when, with an object carried, the fingers close fully or the
+     gripper reports the object dropped (fault 3).
+   - retry at 80 % force (operator's choice): close stopped at 79 % (about
+     8 mm, the stalk) with done flag 2; partway up the lift the fingers
+     closed fully and the new check stopped the arm at once. A banana held
+     only by its stalk end does not stay in this parallel gripper: the
+     19 cm body is a lever on an 8 mm stalk and twists it out of the flat
+     finger pads.
+   - third try, at the operator's suggestion: the stalk's free end (6.5 mm
+     from its tip) and 1 mm lower (fingertips 14 mm above the table), 80 %
+     force. Close stopped at 82 % (holding); the banana stayed in through
+     the 370 mm lift and the move over bin B. Over the bin the fingers crept
+     to 96 % (the stalk end being squeezed thin). On the first tilt step
+     they reached 97 % and the drop check stopped the arm. The operator
+     took the banana out by hand; the arm went home (one checked move).
+     A new `--tilt-release MM` mode (tip, lower MM, open, back up, tip back,
+     home) was ready but not used to the end.
+   - Result: with flat pads, a banana held by its stalk gets off the table
+     and over the bin, but not reliably into it. Not used in the demo.
+
 **Speed readings:** the state stream's global speed for automatic mode read
 0.10 and later 0.05, but the moves ran at the same speed both times (20 %
 moves at 9-12 mm/s, about 10 % of full speed). The script's speed limit
@@ -335,7 +385,10 @@ Tests: `python3 scripts/pick_plan.py` covers:
 
 ## Not done yet
 
-- A pick of the banana (at the image border from home) and a pick at a
-  higher global speed for the video.
+- The banana: needs softer or shaped finger pads for the stalk grip.
+- The ruler's tipped release at the tilt height (the tilt itself worked).
+- A pick at a higher global speed for the video.
+- An arm-link clearance check (wrist links against the table and objects)
+  for tipped poses.
 - A sorting loop: pick_run handles one object; the next object needs a new
   run from home.

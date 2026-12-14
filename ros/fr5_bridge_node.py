@@ -49,6 +49,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 XMLRPC_PORT = 20003
 ARM_MAX_AGE_S = 1.0
 HEIGHT_WAIT_S = 3.0     # at a new rest, wait this long for a measured height
+SIDE_OFFSETS = (0.0, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0, None)  # None: none
+TILT_OFFSETS = (0.0, 30.0, -30.0, 60.0, -60.0)
+LOOK_TURNS = (0.0, 180.0, 90.0, -90.0)
 
 
 class ReadOnlyController:
@@ -327,18 +330,8 @@ class Bridge(Node):
                                     throttle_duration_sec=30.0)
             return
         start = [float(v) for v in a["flange_pose"]]
-        ik, ready = None, self.controller_ready()
-        # a tipped release: if the IK refuses it, the hanging end's direction turned by
-        # these angles from the robot's
-        for off in (0.0, 30.0, -30.0, 60.0, -60.0):
-            steps, info = self.pp.sequence(nxt, g, st.get("objects", []), self.cell, table_z,
-                                           tcp, start, self.X, tilt_dir_offset=off)
-            ok = self.pp.check(steps, info, self.cell, table_z)
-            if ready:
-                ik = self.ik_check(steps, start, a["joints_deg"])
-            if (info.get("placement") or {}).get("mode") != "tilt" or ik or not ready:
-                break
-        info["tilt_dir_offset_deg"] = off
+        steps, info, ok, ik, tried = self.plan_variants(nxt, g, st, table_z, tcp, start, a)
+        info["variants_tried"] = tried
         plan = {"dry_run": True, "object": {"id": nxt["id"], "class": nxt["class"],
                                             "bin": nxt["bin"], "height": nxt.get("height")},
                 "grasp": g, "still_since_ns": a.get("still_since_ns"), "locked": bool(self.lock),
@@ -348,11 +341,68 @@ class Bridge(Node):
         self.pub.publish(String(data=json.dumps(plan)))
         self.log_plan(plan)
 
+    def plan_variants(self, nxt, g, st, table_z, tcp, start, a):
+        """Steps for the object; when the controller's IK refuses one of the moves,
+        the free choices that move depends on are varied, one at a time:
+          side view                  its direction round the object (SIDE_OFFSETS;
+                                     last: no side view, the height then stays the
+                                     class height)
+          look                       the look pose's wrist turned (LOOK_TURNS: it only
+                                     needs the camera above the object), then as below
+          above .. lift              the other wrist turn of the same grasp (the
+                                     grasp planner's rz_alt: the jaws are symmetric,
+                                     and it checked the camera stays clear)
+          to bin, lower, up, home    the object turned 180 deg at the bin (flat or
+                                     on the diagonal: either way fits; for "home" it
+                                     leaves the wrist nearer the home pose's turn)
+          tilt / untilt              the hanging end's direction (TILT_OFFSETS)
+        Returns (steps, info, checks ok, IK ok, variants tried)."""
+        ready = self.controller_ready()
+        side_i = tilt_i = look_i = 0
+        grasp, bin_turn, flipped = g, 0.0, False
+        tried = []
+        for _ in range(24):
+            v = {"side": SIDE_OFFSETS[side_i], "tilt": TILT_OFFSETS[tilt_i],
+                 "look_turn": LOOK_TURNS[look_i], "rz": grasp["rz_deg"], "bin_turn": bin_turn}
+            tried.append(v)
+            steps, info = self.pp.sequence(nxt, grasp, st.get("objects", []), self.cell,
+                                           table_z, tcp, start, self.X,
+                                           tilt_dir_offset=v["tilt"], side_dir_offset=v["side"],
+                                           bin_turn=bin_turn, look_turn=v["look_turn"])
+            ok = self.pp.check(steps, info, self.cell, table_z)
+            if not ready:
+                return steps, info, ok, None, tried
+            ik = self.ik_check(steps, start, a["joints_deg"])
+            if ik:
+                return steps, info, ok, ik, tried
+            bad = next((s_["step"] for s_ in steps if (s_.get("ik") or {}).get("problems")), "")
+            if bad == "side view" and side_i + 1 < len(SIDE_OFFSETS):
+                side_i += 1
+            elif bad == "look" and look_i + 1 < len(LOOK_TURNS):
+                look_i, side_i = look_i + 1, 0
+            elif bad in ("look", "above", "down", "lift") and not flipped and \
+                    grasp.get("rz_alt") is not None:
+                rz2 = grasp["rz_alt"]
+                grasp = dict(grasp, rz_deg=rz2, rz_alt=grasp["rz_deg"],
+                             flange=grasp["flange"][:5] + [rz2] if grasp.get("flange") else None)
+                flipped, side_i, look_i = True, 0, 0
+            elif bad in ("to bin", "lower", "up", "home") and not bin_turn and \
+                    (info.get("placement") or {}).get("mode") in ("flat", "diagonal"):
+                bin_turn = 180.0
+            elif bad.startswith(("tilt", "untilt")) and tilt_i + 1 < len(TILT_OFFSETS):
+                tilt_i += 1
+            else:
+                return steps, info, ok, ik, tried
+        return steps, info, ok, ik, tried
+
     def log_plan(self, plan):
         o = plan["object"]
         h = o.get("height") or {}
-        rows = ["plan for %s #%d -> bin %s (height %s mm, %s) (DRY RUN, nothing sent): %s" % (
+        tried = (plan.get("info") or {}).get("variants_tried") or []
+        rows = ["plan for %s #%d -> bin %s (height %s mm, %s%s) (DRY RUN, nothing sent): %s" % (
             o["class"], o["id"], o["bin"], h.get("mm"), h.get("src"),
+            "; IK alternatives tried: %d, used %s" % (len(tried), tried[-1]) if len(tried) > 1
+            else "",
             "all checks pass" if plan["ok"] else "NOT OK" + (
                 "" if plan["ik_ok"] is not None else " (no IK check)"))]
         for i, s in enumerate(plan["steps"], 1):

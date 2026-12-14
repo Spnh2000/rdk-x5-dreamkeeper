@@ -199,7 +199,8 @@ def look_pose(xy, z, rz, X, cam_height):
     return [float(f[0]), float(f[1]), float(f[2]), DOWN_RX, DOWN_RY, float(wrap(rz))]
 
 
-def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offset=0.0):
+def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offset=0.0,
+             side_dir_offset=0.0, bin_turn=0.0, look_turn=0.0):
     """The steps for one object. target: the sorter's object (class, bin, id,
     base_mm); grasp: its grasp plan; objects: everything in view; start: the
     flange pose now; X: camera pose in the flange frame. Returns (steps, info)."""
@@ -238,22 +239,27 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
     if sz - tcp < tip_travel - 1e-6:
         move("rise", sx, sy, tip_travel, start[5], sp["travel"],
              "straight up to travel height first", rx=start[3], ry=start[4])
-    look = look_pose(grasp_xy(grasp), table_z, rz, X, cell["look_camera_height_mm"])
+    # the look pose only needs the camera above the object: its wrist may face any way
+    # (look_turn; the wrist turns back to the grasp's rz on the way to "above")
+    rz_look = wrap(rz + look_turn)
+    look = look_pose(grasp_xy(grasp), table_z, rz_look, X, cell["look_camera_height_mm"])
     cam_start = np.asarray(start[:3], float) + Rrpy(*start[3:6]) @ X[:3, 3]
-    cam_look = np.asarray(look[:3], float) + R_down(rz) @ X[:3, 3]
+    cam_look = np.asarray(look[:3], float) + R_down(rz_look) @ X[:3, 3]
     gxy = np.asarray(grasp_xy(grasp), float)
-    if math.hypot(*(cam_look - cam_start)[:2]) < cell["min_view_baseline_mm"]:
+    if side_dir_offset is not None and \
+            math.hypot(*(cam_look - cam_start)[:2]) < cell["min_view_baseline_mm"]:
         away = gxy - cam_start[:2]
         away = away / np.linalg.norm(away) if np.linalg.norm(away) > 1.0 else np.array([1.0, 0.0])
-        side = look_pose(gxy + cell["side_view_mm"] * away, table_z, rz, X,
+        away = unit2(math.degrees(math.atan2(away[1], away[0])) + side_dir_offset)
+        side = look_pose(gxy + cell["side_view_mm"] * away, table_z, rz_look, X,
                          cell["look_camera_height_mm"])
-        move("side view", side[0], side[1], side[2] - tcp, rz, sp["travel"],
+        move("side view", side[0], side[1], side[2] - tcp, rz_look, sp["travel"],
              "camera %.0f mm beside the object: a second view for its height (the start view "
              "is only %.0f mm from the look view)" % (cell["side_view_mm"],
                                                       math.hypot(*(cam_look - cam_start)[:2])))
         other("dwell", "wait", "let the sorter see the objects from here", seconds=
               cell["side_view_dwell_s"])
-    move("look", look[0], look[1], look[2] - tcp, rz, sp["travel"],
+    move("look", look[0], look[1], look[2] - tcp, rz_look, sp["travel"],
          "camera %.0f mm above the table, straight above the object"
          % cell["look_camera_height_mm"])
     other("replan", "wait", "arm at rest; the sorter plans the same object again (same class, "
@@ -287,6 +293,10 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
         tip_bin = max(tip_carry, bf[2] - tcp, wall_z + clear + hang)
         pl = placement(grasp, cell, X, bf[:2], tilt_dir_offset)
         info["placement"] = pl
+        if pl["mode"] in ("flat", "diagonal") and bin_turn:
+            pl = dict(pl, rz=wrap(pl["rz"] + bin_turn),
+                      why=pl["why"] + "; turned %.0f deg at the bin" % bin_turn)
+            info["placement"] = pl
         rzb = pl["rz"]
         if pl["mode"] == "tilt":
             # tipped high enough that the swinging object clears the walls, and let go
@@ -618,6 +628,28 @@ def _self_test():
     check_("start view above the object -> side view and dwell before the look",
            sv is not None and names.index("side view") + 2 == names.index("look")
            and check(st, inf, cellb, table), names[:5])
+    # the side view's direction turned (IK alternatives), or none
+    st90, _ = sequence(rul, gr_, [rul], cellb, table, tcp, above_start, Xc, side_dir_offset=90.0)
+    sv90 = next(x for x in st90 if x["step"] == "side view")
+    def axis_hit(f):                           # where the optical axis meets the table
+        R_ = Rrpy(*f[3:])
+        c_, d_ = np.array(f[:3]) + R_ @ Xc[:3, 3], R_ @ Xc[:3, 2]
+        return (c_ + d_ * ((table - c_[2]) / d_[2]))[:2]
+    a0 = axis_hit(sv["flange"]) - [gr_["x"], gr_["y"]]
+    a1 = axis_hit(sv90["flange"]) - [gr_["x"], gr_["y"]]
+    turn_ = wrap(math.degrees(math.atan2(a1[1], a1[0]) - math.atan2(a0[1], a0[0])))
+    stn, _ = sequence(rul, gr_, [rul], cellb, table, tcp, above_start, Xc, side_dir_offset=None)
+    check_("side view turned 90 deg round the object; None: no side view",
+           abs(turn_ - 90.0) < 1.0 and "side view" not in [x["step"] for x in stn],
+           "turned %.1f deg" % turn_)
+    # the object turned 180 deg at the bin (flat): the mug still centred over it
+    st2, inf2 = sequence(mugA, gm, [mugA], cellb, table, tcp, low_start, Xc, bin_turn=180.0)
+    tb2 = next(x for x in st2 if x["step"] == "to bin")
+    turn2 = tb2["flange"][5] - gm["rz_deg"]
+    cen2 = np.array(tb2["tip"][:2]) + 49.0 * unit2(30.5 + turn2)
+    check_("object turned 180 deg at the bin: still centred over it",
+           np.allclose(cen2, bD[:2]) and abs(abs(wrap(tb2["flange"][5] - tb["flange"][5])) - 180) < 1e-6,
+           "mug centre %s" % np.round(cen2, 1))
     print("self-test", "passed" if ok else "FAILED")
     return ok
 
