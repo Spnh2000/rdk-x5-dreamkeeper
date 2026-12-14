@@ -168,6 +168,42 @@ state stream now carries its position, done flag, fault and active bits
 - `MoveGripper` must get `rotNum` as a double: the controller rejects an
   int.
 
+## Sorting the table (the demo)
+
+One command on the laptop, with the arm switched on, enabled, in automatic
+mode, without error, the gripper active, and the operator at the emergency
+stop:
+
+```bash
+scripts/sort_demo.sh                          # all five classes
+CLASSES=cup,rpi_case,rdkx5_case,ruler scripts/sort_demo.sh
+GLOBAL_PCT=20 scripts/sort_demo.sh            # the global speed set on the pendant
+```
+
+It restores the board's route to the controller, starts the board pipeline if
+it is not running, opens RViz on the laptop (`viz/run_viz.sh`), and runs
+`pick_run.py --loop` on the board in the terminal. The controller's address
+is read from `~/.config/dreamkeeper/fr5.env` on the laptop (`FR5_IP`,
+`FR5_LOCAL_IP`), not from this repo.
+
+The loop checks readiness, lists what it sees (each object of the classes:
+pickable, or why not), and waits for "go" typed in the terminal. Then, from
+home, one object after another:
+
+1. after the view settled (3.5 s at rest: stable objects, measured heights),
+   the next pickable object (the sorter's choice first)
+2. the bridge locked on it; its plan from home has to pass every check and
+   the IK (else the object is skipped)
+3. the pick and place as above, ending at home
+
+A missed grasp (fingers fully closed) is tried once more, then skipped. Any
+other stop (watchdog, controller error, an object dropping while carried, a
+refused move) ends the loop with the arm standing where it is. Ctrl+C stops
+the arm. The loop ends when, twice 3 s apart, nothing pickable is left; it
+then lists what was sorted, what was skipped and why, and what is still on
+the table and why it is not pickable (for example "at image border": move it
+into view and run again).
+
 ## Running a pick
 
 ```bash

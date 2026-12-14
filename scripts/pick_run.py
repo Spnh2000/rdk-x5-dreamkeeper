@@ -41,6 +41,14 @@ in the fingers is not dropped), exit code 1.
     FR5_IP=<ip> python3 pick_run.py --move --until look  # moves: up to and incl. "look"
     FR5_IP=<ip> python3 pick_run.py --move --pause-after look,lift
         # moves; after those steps waits until the file --go-file exists (then deletes it)
+    FR5_IP=<ip> python3 pick_run.py --loop [--move] [--classes cup,ruler]
+        # the sorting loop (scripts/sort_demo.sh starts it): shows what it sees,
+        # waits for "go" typed in the terminal, then from home, one object after
+        # another: lock the bridge on the next pickable object, wait for its plan
+        # from home (all checks + IK), run it. A missed grasp is tried once more,
+        # then skipped; an object whose plan does not pass is skipped; any other
+        # stop (watchdog, error, drop, refused move) ends the loop with the arm
+        # standing. Ends when nothing pickable is left (home, report).
     FR5_IP=<ip> python3 pick_run.py --up 80 [--move]
         # one MoveL straight up by 80 mm, same orientation, 10 %, checked (IK)
     FR5_IP=<ip> python3 pick_run.py --home [--move]
@@ -77,6 +85,10 @@ LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 class Stop(Exception):
     pass
+
+
+class Missed(Stop):
+    """The fingers closed on nothing; the gripper is open again and the arm back up."""
 
 
 def proxy(ip, timeout):
@@ -189,7 +201,7 @@ class Runner(Node):
             self.locked = False
 
     # --- readiness ------------------------------------------------------------
-    def readiness(self, need_plan=True):
+    def readiness(self, need_plan=True, check_gripper=None):
         t0 = time.monotonic()                       # ROS discovery can take a few s
         while (self.arm is None or (need_plan and self.plan is None)) \
                 and time.monotonic() - t0 < 5.0:
@@ -226,7 +238,7 @@ class Runner(Node):
         zero = t[0] == 0 and w[0] == 0 and all(abs(v) < 1e-6 for v in t[1:7] + w[1:7])
         checks.append(("tool %d and work object %d have zero offsets" % (tool, user), zero,
                        "tool %s, wobj %s" % (t[1:7], w[1:7])))
-        if need_plan:                       # single moves do not use the gripper
+        if need_plan if check_gripper is None else check_gripper:  # single moves: no gripper
             g = a.get("gripper") or {}
             idx = self.args.gripper
             checks.append(("gripper %d active, no fault" % idx,
@@ -556,6 +568,21 @@ class Runner(Node):
         pointing down about the fingertips in 10 deg steps, then home; all
         checked before the first move (work cell, heights, IK)."""
         ok, tool, user = self.readiness(need_plan=False)
+        steps = self.recover_steps(float(self.args.recover))
+        if self.args.move:
+            if not ok:
+                raise Stop("not ready")
+            self.countdown()
+        elif not ok:
+            self.say("NOT READY: showing the commands anyway")
+        for s_ in steps:
+            self.say("%-12s %s" % (s_["step"], s_["why"]))
+            self.movel(s_, tool, user)
+        self.say("done")
+
+    def recover_steps(self, up_mm):
+        """Checked steps from here to home: straight up up_mm (if > 0), back to
+        pointing down about the fingertips (if tipped), home."""
         sys.path.insert(0, HERE)
         import numpy as np
         import pick_plan as pp
@@ -574,11 +601,12 @@ class Runner(Node):
         a = self.state()
         f0 = [float(v) for v in a["flange_pose"]]
         R0 = pp.Rrpy(*f0[3:])
-        up = np.array([0.0, 0.0, float(self.args.recover)])
+        up = np.array([0.0, 0.0, max(0.0, float(up_mm))])
         P = np.array(f0[:3]) + R0 @ [0.0, 0.0, self.tcp] + up      # fingertips after "up"
-        steps = [{"step": "up", "do": "MoveL", "flange": [f0[0], f0[1], f0[2] + up[2]] + f0[3:],
-                  "tip": P.tolist(), "tip_z": float(P[2]), "speed_pct": 10.0, "carry": False,
-                  "why": "straight up %.0f mm, orientation kept" % up[2]}]
+        steps = [] if up[2] < 0.5 else [
+            {"step": "up", "do": "MoveL", "flange": [f0[0], f0[1], f0[2] + up[2]] + f0[3:],
+             "tip": P.tolist(), "tip_z": float(P[2]), "speed_pct": 10.0, "carry": False,
+             "why": "straight up %.0f mm, orientation kept" % up[2]}]
         t = R0[:, 2]
         ang = math.degrees(math.acos(max(-1.0, min(1.0, -t[2]))))  # tool axis from straight down
         if ang > 0.5:
@@ -616,16 +644,7 @@ class Runner(Node):
                 "".join(" | " + q for q in s_.get("problems", []))))
         if not (ok_checks and ok_ik):
             raise Stop("recovery did not pass its checks")
-        if self.args.move:
-            if not ok:
-                raise Stop("not ready")
-            self.countdown()
-        elif not ok:
-            self.say("NOT READY: showing the commands anyway")
-        for s_ in steps:
-            self.say("%-12s %s" % (s_["step"], s_["why"]))
-            self.movel(s_, tool, user)
-        self.say("done")
+        return steps
 
     def run_tilt_release(self):
         """Holding an object over a bin, flange pointing down: tip it 90 deg about
@@ -723,7 +742,175 @@ class Runner(Node):
                 self.gripper(s_)
         self.say("done")
 
+    # --- the sorting loop ------------------------------------------------------
+    def fresh_status(self, rest, wait_s):
+        """The sorter's status at this arm rest, after its objects settled
+        (stable, heights measured: the bridge's HEIGHT_WAIT_S), or None."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < wait_s:
+            self.spin(0.2)
+            a, st = self.state(), self.status
+            if not (a.get("still") and st and st.get("arm") and st["arm"].get("still")):
+                continue
+            age = (a.get("stamp_ns", 0) - (a.get("still_since_ns") or 0)) / 1e9
+            if age >= 3.5:
+                return st
+        return None
+
+    def eligible(self, st, skipped):
+        """Pickable objects of the loop's classes, not skipped (same class within
+        40 mm); the sorter's own choice first."""
+        out = []
+        for o in st.get("objects", []):
+            g = o.get("grasp")
+            if o["class"] not in self.args.classes or not o.get("graspable") or not g:
+                continue
+            if any(k[0] == o["class"] and math.hypot(g["x"] - k[1], g["y"] - k[2]) < 40.0
+                   for k in skipped):
+                continue
+            out.append(o)
+        nxt = (st.get("next") or {}).get("id")
+        return sorted(out, key=lambda o: o["id"] != nxt)
+
+    def plan_for(self, o, rest):
+        """Lock the bridge on this object and wait for its plan from this rest."""
+        g = o["grasp"]
+        self.pub_lock.publish(String(data=json.dumps({"class": o["class"], "x": g["x"],
+                                                      "y": g["y"]})))
+        self.locked = True
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 20.0:
+            self.spin(0.2)
+            p = self.plan
+            if (p and p.get("locked") and p.get("still_since_ns") == rest
+                    and p["object"]["class"] == o["class"]
+                    and math.hypot(p["grasp"]["x"] - g["x"], p["grasp"]["y"] - g["y"]) < 40.0):
+                return p
+        return None
+
+    def at_home(self, cell):
+        f, h = self.state()["flange_pose"], cell["home"]["flange"]
+        return math.dist(f[:3], h[:3]) < 5.0 and all(ang(f[i], h[i]) < 2.0 for i in range(3, 6))
+
+    def go_home(self, tool, user, cell):
+        """Checked: straight up if the fingertips are low, upright if tipped, home."""
+        a = self.state()
+        sys.path.insert(0, HERE)
+        import pick_plan as pp
+        f = a["flange_pose"]
+        tip_z = tip_of(f, self.tcp)[2]
+        need = self.table_z + (cell.get("bin_wall_top_mm") or 0.0) + cell["clearance_mm"] + 5.0
+        steps = self.recover_steps(max(0.0, need - tip_z))
+        for s_ in steps:
+            self.say("%-12s %s" % (s_["step"], s_["why"]))
+            self.movel(s_, tool, user)
+
+    def scene(self, st, skipped=()):
+        rows = []
+        for o in st.get("objects", []):
+            if o["class"] not in self.args.classes:
+                continue
+            h = o.get("height") or {}
+            ok = o.get("graspable") and o.get("grasp")
+            rows.append("  %-10s #%-4d -> bin %s  %s" % (
+                o["class"], o["id"], o.get("bin", "?"),
+                "pickable (%s, height %s mm %s)" % ((o.get("grasp") or {}).get("rule"),
+                                                    h.get("mm"), h.get("src")) if ok
+                else "not pickable: " + ", ".join(o.get("why_not") or ["no grasp"])))
+        return "\n".join(rows) or "  (no objects of these classes in view)"
+
+    def confirm_start(self):
+        if self.args.yes:
+            return
+        if not sys.stdin.isatty():
+            raise Stop("the loop needs a terminal to confirm the start (or --yes)")
+        self.say("\nThe arm will now pick and sort these objects one after another until "
+                 "none is left.\nOperator at the emergency stop, nobody near the arm. "
+                 "Ctrl+C stops the arm at any time.")
+        if input("Type go and Enter to start: ").strip().lower() != "go":
+            raise Stop("not started")
+
+    def run_loop(self):
+        """Picks and sorts every pickable object of --classes, one after another,
+        from home, until none is left (see the module text)."""
+        ok, tool, user = self.readiness(need_plan=False, check_gripper=True)
+        sys.path.insert(0, HERE)
+        import pick_plan as pp
+        cell = pp.load_cell(self.args.workcell)
+        if not (cell.get("home") or {}).get("flange"):
+            raise Stop("no home pose taught")
+        t0 = time.monotonic()
+        while self.status is None and time.monotonic() - t0 < 5.0:
+            self.spin(0.1)
+        st = self.status
+        if not st or (st.get("cell") or {}).get("table_z_mm") is None:
+            raise Stop("no sorter status")
+        self.table_z, self.tcp = st["cell"]["table_z_mm"], st["cell"]["tcp_length_mm"]
+        self.say("\nClasses: %s. In view now:\n%s" % (", ".join(self.args.classes),
+                                                        self.scene(st)))
+        if not self.args.move:
+            self.say("\nshow only: the loop needs --move")
+            return
+        if not ok:
+            raise Stop("not ready")
+        self.confirm_start()
+        self.countdown()
+        sorted_, skipped, attempts = [], [], {}
+        t_start = time.monotonic()
+        while True:
+            if not self.at_home(cell):
+                self.say("\n-- back to home")
+                self.go_home(tool, user, cell)
+            rest = self.state().get("still_since_ns")
+            st = self.fresh_status(rest, 20.0)
+            if st is None:
+                raise Stop("no settled view from home within 20 s")
+            cands = self.eligible(st, skipped)
+            if not cands:                      # look once more after a moment
+                self.spin(3.0)
+                st = self.status or st
+                cands = self.eligible(st, skipped)
+            if not cands:
+                break
+            o = cands[0]
+            g = o["grasp"]
+            key = (o["class"], g["x"], g["y"])
+            self.say("\n== %d. %s #%d -> bin %s (grasp at x %.0f y %.0f, %s)" % (
+                len(sorted_) + 1, o["class"], o["id"], o["bin"], g["x"], g["y"], g.get("rule")))
+            plan = self.plan_for(o, rest)
+            if plan is None or not plan.get("ok"):
+                why = "no plan from the bridge" if plan is None else "its plan did not pass: %s" % [
+                    (s_["step"], s_.get("problems") or (s_.get("ik") or {}).get("problems"))
+                    for s_ in plan["steps"] if s_.get("problems") or
+                    (s_.get("ik") or {}).get("problems")][:2]
+                self.say("   skipped: " + why)
+                skipped.append(key + (why,))
+                self.unlock()
+                continue
+            try:
+                self.execute(plan, tool, user)
+                sorted_.append("%s -> %s" % (o["class"], o["bin"]))
+                self.say("   sorted (%d so far, %.0f s)" % (len(sorted_), time.monotonic() - t_start))
+            except Missed as e:
+                n = attempts[(o["class"], round(g["x"] / 40), round(g["y"] / 40))] = \
+                    attempts.get((o["class"], round(g["x"] / 40), round(g["y"] / 40)), 0) + 1
+                self.say("   %s (attempt %d)" % (e, n))
+                if n >= 2:
+                    skipped.append(key + ("missed twice",))
+            finally:
+                self.unlock()
+        if not self.at_home(cell):
+            self.go_home(tool, user, cell)
+        self.say("\n== done in %.0f s: %d sorted%s" % (
+            time.monotonic() - t_start, len(sorted_),
+            "".join("\n   " + x for x in sorted_)))
+        if skipped:
+            self.say("skipped:" + "".join("\n   %s at x %.0f y %.0f: %s" % k for k in skipped))
+        self.say("left in view:\n" + self.scene(self.status or st))
+
     def run(self):
+        if self.args.loop:
+            return self.run_loop()
         if self.args.tilt_release is not None:
             return self.run_tilt_release()
         if self.args.recover:
@@ -747,6 +934,13 @@ class Runner(Node):
         if self.args.move:
             self.countdown()
             self.lock(plan)
+        self.execute(plan, tool, user)
+        self.unlock()
+        self.say("done")
+
+    def execute(self, plan, tool, user):
+        """Runs a checked plan's steps (replanning at "replan")."""
+        o = plan["object"]
         steps, i = plan["steps"], 0
         while i < len(steps):
             s = steps[i]
@@ -767,7 +961,7 @@ class Runner(Node):
                         above = next(x for x in steps if x["step"] == "above")
                         self.movel(dict(above, speed_pct=min(above["speed_pct"], 10.0)),
                                    tool, user)
-                        raise Stop("missed the %s" % o["class"])
+                        raise Missed("missed the %s" % o["class"])
                     self.say("  holding")
             elif s["do"] == "wait" and s["step"] == "dwell":
                 end = time.monotonic() + float(s.get("seconds", 1.0))
@@ -789,13 +983,18 @@ class Runner(Node):
                 self.say("stopped after %s (--until)" % s["step"])
                 break
             i += 1
-        self.unlock()
-        self.say("done")
+        return plan
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--move", action="store_true", help="MOVE THE ARM (else show only)")
+    ap.add_argument("--loop", action="store_true",
+                    help="sort every pickable object of --classes, one after another")
+    ap.add_argument("--classes", default="cup,rpi_case,rdkx5_case,ruler,banana",
+                    type=lambda t: [x for x in t.split(",") if x])
+    ap.add_argument("--yes", action="store_true",
+                    help="start the loop without typing go (only for an unattended test)")
     ap.add_argument("--until", help="stop after this step (e.g. look, lift)")
     ap.add_argument("--pause-after", default="", type=lambda t: [x for x in t.split(",") if x],
                     help="steps after which to wait for --go-file")
