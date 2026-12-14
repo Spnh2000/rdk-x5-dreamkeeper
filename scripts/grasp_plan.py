@@ -67,6 +67,9 @@ PARAMS = {
     "body_r_mm": math.hypot(35.0, 50.0) / 2, "margin_mm": 3.0, "cup_wall_mm": 5.0,
     "handle_keepout_deg": 60.0, "handle_min_mm": 8.0, "handle_in_mm": (5.0, 7.0, 9.0, 11.0),
     "stem_z_mm": 14.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0,   # 15 -> 14 (operator)
+    # the banana grasp goes this much below the stalk height found above (the stalk
+    # is looked for at stem_z_mm; operator 2026-12-14: 2 mm deeper)
+    "stem_down_mm": 2.0,
     "approach_mm": 80.0, "jaw_flange_deg": -45.0, "tcp_len_mm": 128.6,
     # camera centre in the flange frame (calibration; the sorter passes its own), size
     "cam_flange_mm": (-75.8, -75.9, 34.4), "cam_r_mm": 25.0, "cam_below_mm": 10.0,
@@ -284,7 +287,8 @@ def candidates_stem(o, p, table_z, res=1.0):
         if c is None or a is None or b is None or np.allclose(a, b):
             continue
         psi = (math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) + 90.0) % 180.0
-        out.append((abs(at - d.max() / 2.0), (c, psi, table_z + p["stem_z_mm"])))
+        out.append((abs(at - d.max() / 2.0),
+                    (c, psi, table_z + p["stem_z_mm"] - p.get("stem_down_mm", 0.0))))
     # the middle of the stalk first (operator 2026-12-14: near the body the banana
     # twisted out, at the very end the fingers slipped past it twice)
     out = [cand for _, cand in sorted(out, key=lambda t: t[0])]
@@ -448,8 +452,8 @@ def _self_test():
     g = plan(banana, [], p, table, 0.0)
     stalk_end = (np.array([[90.0, 0.004 * 90 ** 2]]) @ rot.T + [-400, -50])[0]
     d = math.hypot(g["x"] - stalk_end[0], g["y"] - stalk_end[1]) if "x" in g else -1
-    check("banana: in the middle of the stalk (12-20 mm from its tip), fingertips 14 mm up",
-          "x" in g and 12 <= d <= 20 and abs(g["z"] - (table + 14)) < 1e-6,
+    check("banana: in the middle of the stalk (12-20 mm from its tip), fingertips 12 mm up",
+          "x" in g and 12 <= d <= 20 and abs(g["z"] - (table + 12)) < 1e-6,
           g if "x" not in g else "%.1f mm from the stalk tip, jaws %.0f deg" % (d, g["jaw_deg"]))
     at = np.linalg.solve(rot, np.array([g.get("x", 0), g.get("y", 0)]) - [-400, -50])[0]
     tangent = math.degrees(0.5 + math.atan(2 * 0.004 * at))
