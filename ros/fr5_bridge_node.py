@@ -48,6 +48,7 @@ from std_msgs.msg import String
 HERE = os.path.dirname(os.path.abspath(__file__))
 XMLRPC_PORT = 20003
 ARM_MAX_AGE_S = 1.0
+HEIGHT_WAIT_S = 3.0     # at a new rest, wait this long for a measured height
 
 
 class ReadOnlyController:
@@ -304,7 +305,14 @@ class Bridge(Node):
                 self.get_logger().warning("locked object (%s) has no grasp in this view"
                                           % self.lock, throttle_duration_sec=5.0)
             return
-        key = (nxt["id"], nxt["class"], a.get("still_since_ns"))
+        # the sorter measures an object's height once it has a second view, a moment
+        # after the arm comes to rest: wait for it up to HEIGHT_WAIT_S, plan again
+        # when it arrives
+        hsrc = (nxt.get("height") or {}).get("src")
+        age = (a.get("stamp_ns", 0) - (a.get("still_since_ns") or 0)) / 1e9
+        if hsrc != "measured" and age < HEIGHT_WAIT_S:
+            return
+        key = (nxt["id"], nxt["class"], a.get("still_since_ns"), hsrc)
         if self.load_cell():
             self.last_key = None              # plan again with the new poses
         if key == self.last_key:
@@ -319,14 +327,20 @@ class Bridge(Node):
                                     throttle_duration_sec=30.0)
             return
         start = [float(v) for v in a["flange_pose"]]
-        steps, info = self.pp.sequence(nxt, g, st.get("objects", []), self.cell, table_z, tcp,
-                                       start, self.X)
-        ok = self.pp.check(steps, info, self.cell, table_z)
-        ik = None
-        if self.controller_ready():
-            ik = self.ik_check(steps, start, a["joints_deg"])
+        ik, ready = None, self.controller_ready()
+        # a tipped release: if the IK refuses it, the hanging end's direction turned by
+        # these angles from the robot's
+        for off in (0.0, 30.0, -30.0, 60.0, -60.0):
+            steps, info = self.pp.sequence(nxt, g, st.get("objects", []), self.cell, table_z,
+                                           tcp, start, self.X, tilt_dir_offset=off)
+            ok = self.pp.check(steps, info, self.cell, table_z)
+            if ready:
+                ik = self.ik_check(steps, start, a["joints_deg"])
+            if (info.get("placement") or {}).get("mode") != "tilt" or ik or not ready:
+                break
+        info["tilt_dir_offset_deg"] = off
         plan = {"dry_run": True, "object": {"id": nxt["id"], "class": nxt["class"],
-                                            "bin": nxt["bin"]},
+                                            "bin": nxt["bin"], "height": nxt.get("height")},
                 "grasp": g, "still_since_ns": a.get("still_since_ns"), "locked": bool(self.lock),
                 "gripper_now": a.get("gripper"),
                 "checks_ok": ok, "ik_ok": ik, "ok": bool(ok and ik), "info": info,
@@ -336,8 +350,9 @@ class Bridge(Node):
 
     def log_plan(self, plan):
         o = plan["object"]
-        rows = ["plan for %s #%d -> bin %s (DRY RUN, nothing sent): %s" % (
-            o["class"], o["id"], o["bin"],
+        h = o.get("height") or {}
+        rows = ["plan for %s #%d -> bin %s (height %s mm, %s) (DRY RUN, nothing sent): %s" % (
+            o["class"], o["id"], o["bin"], h.get("mm"), h.get("src"),
             "all checks pass" if plan["ok"] else "NOT OK" + (
                 "" if plan["ik_ok"] is not None else " (no IK check)"))]
         for i, s in enumerate(plan["steps"], 1):

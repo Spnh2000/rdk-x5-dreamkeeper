@@ -89,6 +89,16 @@ def ang(a, b):
     return abs((a - b + 180.0) % 360.0 - 180.0)
 
 
+def tip_of(pose, tcp):
+    """Fingertip position for a flange pose (FR5 R = Rz Ry Rx), any orientation."""
+    rx, ry, rz = (math.radians(v) for v in pose[3:6])
+    # third column of Rz(rz) Ry(ry) Rx(rx), times tcp
+    d = (math.cos(rz) * math.sin(ry) * math.cos(rx) + math.sin(rz) * math.sin(rx),
+         math.sin(rz) * math.sin(ry) * math.cos(rx) - math.cos(rz) * math.sin(rx),
+         math.cos(ry) * math.cos(rx))
+    return [pose[i] + tcp * d[i] for i in range(3)]
+
+
 def seg_dist(p, a, b):
     a, b, p = [v[:3] for v in (a, b, p)]
     ab = [b[i] - a[i] for i in range(3)]
@@ -204,19 +214,24 @@ class Runner(Node):
         if sc is not None:
             self.say("  global speed (automatic mode) %.0f %%: a 20 %% move runs at about %.0f mm/s"
                      % (100 * sc, 20 * sc * MM_S_PER_PCT))
+        checks.append(("global speed at most %.0f %% (--max-global-pct)" % self.args.max_global_pct,
+                       sc is not None and 100 * sc <= self.args.max_global_pct + 0.5,
+                       "%s %%" % (None if sc is None else round(100 * sc, 1))))
         tool, user = a["tool"], a["wobj"]
         t = self.rpc.GetToolCoordWithID(tool)
         w = self.rpc.GetWObjCoordWithID(user)
         zero = t[0] == 0 and w[0] == 0 and all(abs(v) < 1e-6 for v in t[1:7] + w[1:7])
         checks.append(("tool %d and work object %d have zero offsets" % (tool, user), zero,
                        "tool %s, wobj %s" % (t[1:7], w[1:7])))
-        g = a.get("gripper") or {}
-        idx = self.args.gripper
-        checks.append(("gripper %d active, no fault" % idx,
-                       bool((g.get("active", 0) >> (idx - 1)) & 1) and g.get("fault") == 0, g))
-        cfg = self.rpc.GetGripperConfig()
-        checks.append(("controller's gripper number is %d" % idx, cfg[0] == 0 and cfg[1] == idx,
-                       cfg))
+        if need_plan:                       # single moves do not use the gripper
+            g = a.get("gripper") or {}
+            idx = self.args.gripper
+            checks.append(("gripper %d active, no fault" % idx,
+                           bool((g.get("active", 0) >> (idx - 1)) & 1) and g.get("fault") == 0,
+                           g))
+            cfg = self.rpc.GetGripperConfig()
+            checks.append(("controller's gripper number is %d" % idx,
+                           cfg[0] == 0 and cfg[1] == idx, cfg))
         ok_plan = p is not None and p.get("ok") is True
         if need_plan:
             checks.append(("bridge plan passed every check", ok_plan,
@@ -264,6 +279,8 @@ class Runner(Node):
         scale = (a.get("speed_scale") or {}).get("auto", 1.0)
         if not 0.0 < scale <= 1.0:
             scale = 1.0
+        if self.args.global_pct:            # the operator's setting, if the reading lags
+            scale = max(scale, self.args.global_pct / 100.0)
         limit = 1.5 * vel * scale * MM_S_PER_PCT + 10.0
         table_z, tcp = self.table_z, self.tcp
         result = {}
@@ -296,8 +313,9 @@ class Runner(Node):
                 reason = "tool %.0f mm/s, limit %.0f" % (speed, limit)
             if reason is None and seg_dist(f, start, target) > 15.0:
                 reason = "flange %.0f mm off the straight path" % seg_dist(f, start, target)
-            if reason is None and f[2] - tcp < table_z + 3.0:
-                reason = "fingertips %.0f mm above the table" % (f[2] - tcp - table_z)
+            tip_z = tip_of(f, tcp)[2]
+            if reason is None and tip_z < table_z + 3.0:
+                reason = "fingertips %.0f mm above the table" % (tip_z - table_z)
             now = time.monotonic()
             left = math.dist(f[:3], target[:3])
             if left < progress[-1][1] - 1.0:
@@ -355,8 +373,11 @@ class Runner(Node):
                 seen_moving = True
             if gs["position_pct"] != last:
                 last, last_t = gs["position_pct"], now
-            final = gs["motion_done"] in (1, 2, 3) and now - last_t > 0.3
-            if final and (seen_moving or now - t0 > 1.5):
+            final = gs["motion_done"] in (1, 2, 3) and now - last_t > 0.6
+            # the position reading can trail the done flag (2026-12-14: 11 % read as
+            # final, 0 % a moment later): opening waits for the reading to arrive
+            arrived = g["pos_pct"] > 3 or gs["position_pct"] <= 3
+            if final and (seen_moving or now - t0 > 1.5) and arrived:
                 break
             if now - t0 > g["max_time_ms"] / 1000.0 + 1.5:
                 raise Stop("gripper did not finish within %.1f s: %s" % (
@@ -521,7 +542,85 @@ class Runner(Node):
         self.movel(s, tool, user)
         self.say("done")
 
+    def run_recover(self):
+        """From a tipped pose: straight up --recover mm (orientation kept), back to
+        pointing down about the fingertips in 10 deg steps, then home; all
+        checked before the first move (work cell, heights, IK)."""
+        ok, tool, user = self.readiness(need_plan=False)
+        sys.path.insert(0, HERE)
+        import numpy as np
+        import pick_plan as pp
+        spec = importlib.util.spec_from_file_location(
+            "fr5_bridge_node", os.path.join(os.path.dirname(HERE), "ros", "fr5_bridge_node.py"))
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        cell = pp.load_cell(self.args.workcell)
+        t0 = time.monotonic()
+        while self.status is None and time.monotonic() - t0 < 5.0:
+            self.spin(0.1)
+        st = self.status
+        if not st or (st.get("cell") or {}).get("table_z_mm") is None:
+            raise Stop("no sorter status (table height, fingertip length)")
+        self.table_z, self.tcp = st["cell"]["table_z_mm"], st["cell"]["tcp_length_mm"]
+        a = self.state()
+        f0 = [float(v) for v in a["flange_pose"]]
+        R0 = pp.Rrpy(*f0[3:])
+        up = np.array([0.0, 0.0, float(self.args.recover)])
+        P = np.array(f0[:3]) + R0 @ [0.0, 0.0, self.tcp] + up      # fingertips after "up"
+        steps = [{"step": "up", "do": "MoveL", "flange": [f0[0], f0[1], f0[2] + up[2]] + f0[3:],
+                  "tip": P.tolist(), "tip_z": float(P[2]), "speed_pct": 10.0, "carry": False,
+                  "why": "straight up %.0f mm, orientation kept" % up[2]}]
+        t = R0[:, 2]
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, -t[2]))))  # tool axis from straight down
+        if ang > 0.5:
+            k = np.cross(t, [0.0, 0.0, -1.0])
+            k = k / np.linalg.norm(k)
+            n = max(1, math.ceil(ang / 10.0))
+            for i in range(1, n + 1):
+                Ri = pp.rot(k, ang * i / n) @ R0
+                F = P - Ri @ [0.0, 0.0, self.tcp]
+                steps.append({"step": "upright %d/%d" % (i, n), "do": "MoveL",
+                              "flange": [float(v) for v in F] + [float(v) for v in pp.rpy(Ri)],
+                              "tip": P.tolist(), "tip_z": float(P[2]), "speed_pct": 10.0,
+                              "carry": False, "why": "back to pointing down, fingertips held"})
+        home = [float(v) for v in cell["home"]["flange"]]
+        steps.append({"step": "home", "do": "MoveL", "flange": home,
+                      "tip": [home[0], home[1], home[2] - self.tcp],
+                      "tip_z": home[2] - self.tcp, "speed_pct": cell["speed_pct"]["travel"],
+                      "carry": False, "why": "taught home pose"})
+        tops = [o["base_mm"]["z_top"] for o in st.get("objects", []) if o.get("base_mm")]
+        top = max(tops + [self.table_z + (cell.get("bin_wall_top_mm") or 0.0),
+                          self.table_z + TALLEST_OBJECT_MM])
+        ok_checks = pp.check(steps, {"top_all_z": top, "top_others_z": top, "hang_mm": 0.0},
+                             cell, self.table_z)
+        ctl = bridge.ReadOnlyController(self.ip)
+        limits = bridge.read_limits(ctl, a["joints_deg"])
+        ok_ik = bridge.ik_check(ctl, limits, bridge.IK_DEFAULTS, steps, f0, a["joints_deg"])
+        self.say("\nrecover: tool axis %.0f deg from pointing down; fingertips %.0f -> %.0f mm "
+                 "above the table" % (ang, (np.array(f0[:3]) + R0 @ [0, 0, self.tcp])[2]
+                                      - self.table_z, P[2] - self.table_z))
+        for s_ in steps:
+            ik = s_.get("ik") or {}
+            self.say("  %-12s flange %s | IK %s%s" % (
+                s_["step"], [round(v, 1) for v in s_["flange"]],
+                "ok" if ik and not ik.get("problems") else ik.get("problems", "not checked"),
+                "".join(" | " + q for q in s_.get("problems", []))))
+        if not (ok_checks and ok_ik):
+            raise Stop("recovery did not pass its checks")
+        if self.args.move:
+            if not ok:
+                raise Stop("not ready")
+            self.countdown()
+        elif not ok:
+            self.say("NOT READY: showing the commands anyway")
+        for s_ in steps:
+            self.say("%-12s %s" % (s_["step"], s_["why"]))
+            self.movel(s_, tool, user)
+        self.say("done")
+
     def run(self):
+        if self.args.recover:
+            return self.run_recover()
         if self.args.up:
             return self.run_up()
         if self.args.home:
@@ -563,6 +662,13 @@ class Runner(Node):
                                    tool, user)
                         raise Stop("missed the %s" % o["class"])
                     self.say("  holding")
+            elif s["do"] == "wait" and s["step"] == "dwell":
+                end = time.monotonic() + float(s.get("seconds", 1.0))
+                while time.monotonic() < end:       # the sorter takes this view
+                    rclpy.spin_once(self, timeout_sec=0.05)
+                    reason = self.safe(self.state()) if self.args.move else None
+                    if reason:
+                        raise Stop(reason)
             elif s["do"] == "wait":
                 new = self.wait_replan(plan)
                 if new is not None:
@@ -590,11 +696,22 @@ def main():
     ap.add_argument("--cls", help="pick an object of this class (else the sorter's next one)")
     ap.add_argument("--home", action="store_true", help="only move to the taught home pose")
     ap.add_argument("--up", type=float, help="only move straight up by this many mm")
+    ap.add_argument("--recover", type=float,
+                    help="from a tipped pose: straight up this many mm, back to pointing "
+                    "down about the fingertips, then home")
     ap.add_argument("--workcell", default=os.path.join(os.path.dirname(HERE), "config",
                                                        "workcell.json"))
     ap.add_argument("--gripper", type=int, default=3, help="gripper number on the controller")
     ap.add_argument("--max-speed-pct", type=float, default=30.0)
+    ap.add_argument("--global-pct", type=float,
+                    help="the global speed set on the pendant (percent), when the reported "
+                    "one does not follow it: the watchdog's speed limit uses the higher")
+    ap.add_argument("--max-global-pct", type=float, default=10.0,
+                    help="refuse to start if the pendant's global speed (automatic mode) is "
+                    "higher (percent)")
     args = ap.parse_args()
+    if args.global_pct and args.global_pct > args.max_global_pct:
+        ap.error("--global-pct above --max-global-pct")
     if os.path.exists(args.go_file):
         os.remove(args.go_file)
     rclpy.init()

@@ -238,6 +238,86 @@ every motion was started only after the operator's go.
 About 4 minutes of motion at global speed 5 %, no error. The case went into
 bin C.
 
+4. **Raspberry Pi case into bin C**, the whole pick without pauses:
+   - look 192 mm in 21.3 s; the grasp moved 2.9 mm with the closer view
+   - open 0 % in 0.8 s; above 164 mm; down 80 mm in 32.6 s
+   - close stopped at 51 % with done flag 2 (holding): 19.6 mm between the
+     fingers. The case is 25 mm on its narrow side, so the fingers press it
+     about 5 mm in at 50 % force; it held.
+   - lift 190 mm; to bin 559 mm in 58 s; lower 45 mm
+   - release: the script read 11 % with done flag 3 and stopped ("did not
+     open"). A second later the gripper read 0 %: the position reading
+     trails the done flag. Opening now waits for the reading to reach open
+     (within the gripper's time limit). The last two steps (up 45 mm, home)
+     were then run as single moves. The case was in bin C.
+
+5. **Dark mug into bin A** (rim grasp: one finger inside the mug, one
+   outside the wall, 20 mm below the rim, at least 60° from the handle),
+   the whole pick without pauses:
+   - look 109 mm; the grasp moved 4.0 mm with the closer view
+   - open 0 % in 0.7 s; above 164 mm; down 80 mm in 32.6 s
+   - close stopped at 94 % with done flag 2 (holding) on the mug's wall
+   - lift 190 mm; to bin A 555 mm in 57.6 s; lower 56 mm
+   - release 0 % in 2.0 s; up; home 473 mm in 49.4 s; no error
+
+   Run with `--global-pct 15` (the operator's setting); the moves ran at
+   the same speed as before (20 % moves at 9-12 mm/s).
+
+6. **Folded ruler into bin D** (moved by the operator from the image border
+   into view; standing on its 20 mm side, 244 mm long), the whole pick
+   without pauses:
+   - look 129 mm; the grasp moved 2.1 mm with the closer view
+   - open 0 % in 0.8 s; above; down 93 mm in 37.8 s to 17 mm above the
+     table
+   - close stopped at 50 % with done flag 2 (holding): 20 mm between the
+     fingers, the ruler's side
+   - lift 190 mm; to bin D 469 mm in 49 s; release 0 %; home 425 mm; no
+     error
+
+7. **Ruler, tipped into bin D** (new placement for the 120 mm bins), with
+   pauses after look, to bin and the last tilt step:
+   - the look pose moved the camera only 47 mm from its home position (the
+     ruler was already almost under it), too little for the two-view height
+     measurement; the class height (34 mm) was used. A side view now comes
+     first when the two views would be less than 80 mm apart.
+   - open, down, close at 50 % (holding), lift to 311 mm, to bin D: as
+     planned
+   - the 9 tilt steps (10° each, 6.6 s each, fingertips held) ended exactly
+     at the planned pose, the ruler hanging vertically, still held
+   - "lower" (121 mm down with the gripper horizontal): after 103 mm the
+     arm's wrist links, which hang below the flange when the gripper is
+     horizontal, touched the table and the objects beside the bin. The
+     planner checks fingers, gripper body, camera and the carried object,
+     not the arm's links. The controller stopped it (collision, error
+     [5, 1]; MoveL returned 186). The operator cleared the error, jogged
+     the arm up by hand and released the ruler.
+   - Fix: a tipped object is let go at the tilt height (its end 40 mm above
+     the walls, about 190 mm above the bin floor), with no lowering.
+
+8. **Dark mug by its handle into bin A** (new handle grasp, two-view height,
+   object centred over the bin), pause after look:
+   - height measured from home and the look pose (cameras about 100 mm
+     apart): 75.0 mm (agreement 0.88); the mug is 70 mm. The other dark mug
+     in view: 80.5 mm (0.82). The plan from the look pose had been made a
+     moment before the measurement and used the class height (70 mm); the
+     bridge now waits up to 3 s at a new rest for the measured height.
+   - the handle grasp: jaws across the handle's outer bar, fingertips 45 mm
+     above the table; the grasp moved 5.5 mm with the closer view
+   - close stopped at 55 % with done flag 2 (holding): about 18 mm, the
+     handle's thickness
+   - before this run the plan was fixed to centre the object, not the
+     fingertips, over the bin: held by the handle the mug hangs about
+     50 mm to the side, and its far side would have reached past the
+     120 mm bin's wall. The fingertips went 47 mm off bin A's centre.
+   - lift, to bin A, lower 111 mm, release (open, done flag 3), up, home:
+     no error
+
+**Speed readings:** the state stream's global speed for automatic mode read
+0.10 and later 0.05, but the moves ran at the same speed both times (20 %
+moves at 9-12 mm/s, about 10 % of full speed). The script's speed limit
+uses the reported value, so it errs on the low side (it would stop a move,
+not let one run fast).
+
 ## Dry run before the first motion
 
 The six grasps the sorter planned live on 2026-12-11 went through steps,
@@ -255,7 +335,7 @@ Tests: `python3 scripts/pick_plan.py` covers:
 
 ## Not done yet
 
-- Picks of the other classes (mug, Pi case, ruler, banana) and a pick at a
+- A pick of the banana (at the image border from home) and a pick at a
   higher global speed for the video.
 - A sorting loop: pick_run handles one object; the next object needs a new
   run from home.

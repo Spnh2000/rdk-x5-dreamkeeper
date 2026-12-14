@@ -17,7 +17,8 @@ Steps (flange pointing straight down, rx 180, ry 0):
   close    gripper close
   lift     straight up to carry height
   to bin   sideways to the bin at carry height
-  lower    straight down to the taught release pose
+  lower    straight down to the taught release pose (not when tipped: let go at the
+           tilt height)
   release  gripper open
   up       straight up to carry height
   home     back to the home pose (taught) or the starting view
@@ -45,12 +46,21 @@ import numpy as np
 CELL = {
     "look_camera_height_mm": 333.0,
     "clearance_mm": 40.0,
-    "extra_hang_mm": {"banana": 180.0},
+    "extra_hang_mm": {"banana": 180.0, "cup": 60.0},   # banana by the stalk, mug by the
+                                                        # handle: may swing / tilt down
+    # square bins, inside side bin_inner_mm, sides along bin_yaw_deg: an object
+    # longer than the side (less bin_margin_mm) is turned onto the diagonal; longer
+    # than the diagonal (or a banana), it is tipped in hanging (see placement)
+    "bin_inner_mm": 120.0, "bin_yaw_deg": 0.0, "bin_margin_mm": 15.0,
+    "tilt_deg": 90.0, "tilt_step_deg": 10.0, "gripper_half_mm": 25.0, "bin_clear_mm": 15.0,
     "speed_pct": {"travel": 20.0, "approach": 10.0, "grasp": 5.0, "lift": 10.0, "bin": 10.0},
     "max_speed_pct": 30.0,
     "workspace": {"x_mm": [-750.0, -100.0], "y_mm": [-450.0, 450.0],
                   "flange_z_mm": [120.0, 600.0]},
     "min_tip_above_table_mm": 5.0,
+    # height measurement needs two views far enough apart (ros/sorter_node.py): if
+    # the start view and the look view are closer, a side view first
+    "min_view_baseline_mm": 80.0, "side_view_mm": 120.0, "side_view_dwell_s": 2.0,
     "bin_wall_top_mm": None,      # tallest bin wall above the table; None: not known
     "home": None,
     "bins": {"A": None, "B": None, "C": None, "D": None},
@@ -95,6 +105,86 @@ def R_down(rz):
     return np.array([[c, s, 0.0], [s, -c, 0.0], [0.0, 0.0, -1.0]])
 
 
+def rot(axis, deg):
+    """Rotation by deg about axis (Rodrigues)."""
+    a = np.asarray(axis, float)
+    a = a / np.linalg.norm(a)
+    K = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+    t = math.radians(deg)
+    return np.eye(3) + math.sin(t) * K + (1.0 - math.cos(t)) * (K @ K)
+
+
+def rpy(R):
+    """FR5 rx, ry, rz (deg) of R = Rz(rz) Ry(ry) Rx(rx)."""
+    return (math.degrees(math.atan2(R[2, 1], R[2, 2])),
+            math.degrees(math.asin(max(-1.0, min(1.0, -R[2, 0])))),
+            math.degrees(math.atan2(R[1, 0], R[0, 0])))
+
+
+def placement(grasp, cell, X, bin_xy, dir_offset=0.0):
+    """How the object goes into a square bin. "flat": as it is held; "diagonal":
+    the wrist turns its long axis onto the bin's diagonal; "tilt": tipped 90 deg
+    about the jaw axis so it hangs into the bin, the hanging end toward the
+    robot (the horizontal gripper then lies over the bin's robot-side wall) and
+    the camera above the flange (it sits across the jaws: the end on the
+    camera's side goes up). dir_offset turns the hanging end's direction away
+    from the robot's by that many degrees (the bridge tries others when the
+    controller's IK refuses one). A banana goes body-down, so it needs the camera on
+    the other side of the jaws. Returns a dict with mode, rz (at the bin) and
+    why; "none" if it does not fit."""
+    obj = grasp.get("obj") or {}
+    L = float(obj.get("length_mm", 0.0))
+    side, margin = cell.get("bin_inner_mm"), cell["bin_margin_mm"]
+    rz = float(grasp["rz_deg"])
+    if not side or L <= side - margin:
+        return {"mode": "flat", "rz": rz, "why": "%.0f mm long, fits the %.0f mm bin" % (L, side or 0)}
+    diag = side * math.sqrt(2.0)
+    jaw = math.radians(grasp["jaw_deg"])
+    j = np.array([math.cos(jaw), math.sin(jaw)])
+    perp = np.array([-j[1], j[0]])                       # across the jaws, horizontal
+    cam = (R_down(rz) @ X[:3, 3])[:2]
+    cam_side = 1.0 if cam @ perp > 0 else -1.0           # the camera's side of the jaws
+    if grasp.get("rule") == "stem" or L > diag - margin:
+        if obj.get("body_off_mm", 0.0) < 15.0:          # symmetric: any end down
+            down = -cam_side
+        else:                                            # banana: the body end down
+            b = math.radians(obj["body_dir_deg"])
+            down = 1.0 if np.array([math.cos(b), math.sin(b)]) @ perp > 0 else -1.0
+            if down == cam_side:
+                down = None
+        if down is not None:
+            u = down * perp
+            want = math.atan2(-bin_xy[1], -bin_xy[0]) + math.radians(dir_offset)
+            d = wrap(math.degrees(want - math.atan2(u[1], u[0])))
+            return {"mode": "tilt", "rz": wrap(rz + d), "jaw_deg": grasp["jaw_deg"] + d,
+                    "down_deg": wrap(math.degrees(math.atan2(u[1], u[0])) + d),
+                    "reach_mm": float(obj.get("reach_mm", L)),
+                    "why": "%.0f mm long: tipped in hanging" % L}
+    if L <= diag - margin:
+        a = obj.get("axis_deg", 0.0)
+        d = min((((cell["bin_yaw_deg"] + k - a) + 90.0) % 180.0 - 90.0 for k in (45.0, 135.0)),
+                key=abs)
+        return {"mode": "diagonal", "rz": wrap(rz + d),
+                "why": "%.0f mm long: turned onto the bin's diagonal (%.0f mm)" % (L, diag)}
+    return {"mode": "none", "rz": rz,
+            "why": "%.0f mm long: longer than the bin's diagonal (%.0f mm), and it cannot be "
+                   "tipped in (the camera is on the side that would go down)" % (L, diag)}
+
+
+def Rrpy(rx, ry, rz):
+    """FR5 R = Rz(rz) Ry(ry) Rx(rx) (deg)."""
+    cx, sx = math.cos(math.radians(rx)), math.sin(math.radians(rx))
+    cy, sy = math.cos(math.radians(ry)), math.sin(math.radians(ry))
+    cz, sz = math.cos(math.radians(rz)), math.sin(math.radians(rz))
+    return (np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+            @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+            @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]))
+
+
+def unit2(deg):
+    return np.array([math.cos(math.radians(deg)), math.sin(math.radians(deg))])
+
+
 def look_pose(xy, z, rz, X, cam_height):
     """Flange pose pointing down at rz that puts the point (xy, z) on the
     camera's optical axis, with the camera cam_height above z. X: camera pose
@@ -109,7 +199,7 @@ def look_pose(xy, z, rz, X, cam_height):
     return [float(f[0]), float(f[1]), float(f[2]), DOWN_RX, DOWN_RY, float(wrap(rz))]
 
 
-def sequence(target, grasp, objects, cell, table_z, tcp, start, X):
+def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offset=0.0):
     """The steps for one object. target: the sorter's object (class, bin, id,
     base_mm); grasp: its grasp plan; objects: everything in view; start: the
     flange pose now; X: camera pose in the flange frame. Returns (steps, info)."""
@@ -131,7 +221,15 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X):
     def move(name, x, y, tip_z, rz_, speed, why, rx=DOWN_RX, ry=DOWN_RY):
         steps.append({"step": name, "do": "MoveL", "speed_pct": speed, "carry": carrying,
                       "flange": [float(x), float(y), float(tip_z + tcp), rx, ry, float(wrap(rz_))],
-                      "tip_z": float(tip_z), "why": why})
+                      "tip": [float(x), float(y), float(tip_z)], "tip_z": float(tip_z),
+                      "why": why})
+
+    def move_R(name, tip, R, speed, why):
+        """MoveL with any orientation R: the flange so the fingertips are at tip."""
+        f = np.asarray(tip, float) - R @ [0.0, 0.0, tcp]
+        steps.append({"step": name, "do": "MoveL", "speed_pct": speed, "carry": carrying,
+                      "flange": [float(v) for v in f] + [float(v) for v in rpy(R)],
+                      "tip": [float(v) for v in tip], "tip_z": float(tip[2]), "why": why})
 
     def other(name, do, why, **kw):
         steps.append(dict({"step": name, "do": do, "why": why}, **kw))
@@ -141,6 +239,20 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X):
         move("rise", sx, sy, tip_travel, start[5], sp["travel"],
              "straight up to travel height first", rx=start[3], ry=start[4])
     look = look_pose(grasp_xy(grasp), table_z, rz, X, cell["look_camera_height_mm"])
+    cam_start = np.asarray(start[:3], float) + Rrpy(*start[3:6]) @ X[:3, 3]
+    cam_look = np.asarray(look[:3], float) + R_down(rz) @ X[:3, 3]
+    gxy = np.asarray(grasp_xy(grasp), float)
+    if math.hypot(*(cam_look - cam_start)[:2]) < cell["min_view_baseline_mm"]:
+        away = gxy - cam_start[:2]
+        away = away / np.linalg.norm(away) if np.linalg.norm(away) > 1.0 else np.array([1.0, 0.0])
+        side = look_pose(gxy + cell["side_view_mm"] * away, table_z, rz, X,
+                         cell["look_camera_height_mm"])
+        move("side view", side[0], side[1], side[2] - tcp, rz, sp["travel"],
+             "camera %.0f mm beside the object: a second view for its height (the start view "
+             "is only %.0f mm from the look view)" % (cell["side_view_mm"],
+                                                      math.hypot(*(cam_look - cam_start)[:2])))
+        other("dwell", "wait", "let the sorter see the objects from here", seconds=
+              cell["side_view_dwell_s"])
     move("look", look[0], look[1], look[2] - tcp, rz, sp["travel"],
          "camera %.0f mm above the table, straight above the object"
          % cell["look_camera_height_mm"])
@@ -171,20 +283,70 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X):
         # with its lowest point clearance_mm above the walls, and the fingertips at
         # least at the taught release height; lifted straight up to that height
         # first, so the sideways move is level
-        tip_bin = max(tip_carry, bf[2] - tcp,
-                      table_z + (wall if wall is not None else 0.0) + clear + hang)
+        wall_z = table_z + (wall if wall is not None else 0.0)
+        tip_bin = max(tip_carry, bf[2] - tcp, wall_z + clear + hang)
+        pl = placement(grasp, cell, X, bf[:2], tilt_dir_offset)
+        info["placement"] = pl
+        rzb = pl["rz"]
+        if pl["mode"] == "tilt":
+            # tipped high enough that the swinging object clears the walls, and let go
+            # there: on 2026-12-14 lowering the tipped gripper 103 mm brought the arm's
+            # wrist links (not checked here) down onto the table and the objects beside
+            # the bin, and the controller stopped it (collision, error 5/1)
+            tip_bin = max(tip_bin, wall_z + clear + pl["reach_mm"])
+            info["tip_release_z"] = tip_bin
         info["tip_bin_z"] = tip_bin
         move("lift", grasp["x"], grasp["y"], tip_bin, rz, sp["lift"],
              "carried object (%.0f mm below the fingertips) clears the other objects and "
              "the bin walls by %.0f mm" % (hang, clear))
-        move("to bin", bf[0], bf[1], tip_bin, rz, sp["travel"], "over bin %s" % target["bin"])
-        lower = bf[2] - tcp < tip_bin - 1e-6
-        if lower:
-            move("lower", bf[0], bf[1], bf[2] - tcp, rz, sp["bin"], "to the taught release pose")
-        grip("release", gr["open_pct"], "open %.0f mm" % grasp["open_mm"], "open, no fault")
-        carrying = False
-        if lower:
-            move("up", bf[0], bf[1], tip_bin, rz, sp["bin"], "straight up")
+        # flat / diagonal: the OBJECT's centre over the bin's, not the fingertips (a
+        # mug held by its handle hangs ~50 mm to the side): the grasp point's offset
+        # from the object's centre, turned with the wrist; tipped: it hangs below the
+        # fingertips, which go over the centre
+        bx, by = bf[0], bf[1]
+        if pl["mode"] != "tilt":
+            o_ = grasp.get("obj") or {}
+            a_ = math.radians(o_.get("body_dir_deg", 0.0) + (rzb - rz))
+            bx -= o_.get("body_off_mm", 0.0) * math.cos(a_)
+            by -= o_.get("body_off_mm", 0.0) * math.sin(a_)
+        info["drop_xy"] = [bx, by]
+        move("to bin", bx, by, tip_bin, rzb, sp["travel"], "over bin %s%s" % (
+            target["bin"], "" if pl["mode"] == "flat" else "; %s" % pl["why"]))
+        if pl["mode"] == "tilt":
+            R0 = R_down(rzb)
+            j = np.array([math.cos(math.radians(pl["jaw_deg"])),
+                          math.sin(math.radians(pl["jaw_deg"])), 0.0])
+            u = np.array([math.cos(math.radians(pl["down_deg"])),
+                          math.sin(math.radians(pl["down_deg"])), 0.0])
+            phi = max((cell["tilt_deg"], -cell["tilt_deg"]),
+                      key=lambda a: -(rot(j, a) @ u)[2])          # u goes down
+            n = max(1, math.ceil(cell["tilt_deg"] / cell["tilt_step_deg"]))
+            P = np.array([bf[0], bf[1], tip_bin])
+            Rs = [rot(j, phi * k / n) @ R0 for k in range(n + 1)]
+            for k in range(1, n + 1):
+                move_R("tilt %d/%d" % (k, n), P, Rs[k], sp["bin"],
+                       "tipping %.0f deg about the jaw axis, fingertips held" % (phi * k / n))
+            Rn = Rs[-1]
+            f_n = P - Rn @ [0.0, 0.0, tcp]
+            cam_up = (Rn @ X[:3, 3])[2]
+            info["tilt"] = {"phi_deg": phi, "camera_above_flange_mm": float(cam_up),
+                            "flange_offset_mm": [float(v) for v in (f_n - P)]}
+            grip("release", gr["open_pct"], "open %.0f mm: it drops %.0f mm into the bin, end "
+                 "first" % (grasp["open_mm"], tip_bin - pl["reach_mm"] - table_z),
+                 "open, no fault")
+            carrying = False
+            for k in range(n - 1, -1, -1):
+                move_R("untilt %d/%d" % (n - k, n), P, Rs[k], sp["bin"],
+                       "tipping back, %.0f deg" % (phi * k / n))
+        else:
+            lower = bf[2] - tcp < tip_bin - 1e-6
+            if lower:
+                move("lower", bx, by, bf[2] - tcp, rzb, sp["bin"],
+                     "to the taught release height, the object centred over the bin")
+            grip("release", gr["open_pct"], "open %.0f mm" % grasp["open_mm"], "open, no fault")
+            carrying = False
+            if lower:
+                move("up", bx, by, tip_bin, rzb, sp["bin"], "straight up")
     else:
         move("lift", grasp["x"], grasp["y"], tip_carry, rz, sp["lift"],
              "carried object %.0f mm below the fingertips clears the others by %.0f mm"
@@ -216,6 +378,14 @@ def check(steps, info, cell, table_z):
             pr.append(s["why"])
         if s["step"] == "to bin" and cell.get("bin_wall_top_mm") is None:
             pr.append("bin wall height not set (bin_wall_top_mm)")
+        pl = info.get("placement") or {}
+        if s["step"] == "to bin" and pl.get("mode") == "none":
+            pr.append(pl["why"])
+        if s["step"].startswith("tilt") and s["step"].split()[-1].split("/")[0] == \
+                s["step"].split("/")[-1] and pl.get("mode") == "tilt" and \
+                info["tilt"]["camera_above_flange_mm"] < 50.0:
+            pr.append("tipped, the camera would be %.0f mm above the flange (not above it)"
+                      % info["tilt"]["camera_above_flange_mm"])
         if s["do"] != "MoveL":
             ok &= not pr
             continue
@@ -231,7 +401,8 @@ def check(steps, info, cell, table_z):
             pr.append("speed %.0f %% over the limit %.0f %%" % (s["speed_pct"],
                                                                cell["max_speed_pct"]))
         if prev is not None:
-            sideways = math.hypot(x - prev["flange"][0], y - prev["flange"][1])
+            t0, t1 = prev.get("tip", prev["flange"]), s.get("tip", s["flange"])
+            sideways = math.hypot(t1[0] - t0[0], t1[1] - t0[1])
             s["turn_deg"] = abs(wrap(s["flange"][5] - prev["flange"][5]))
             if sideways > 1.0:
                 low = min(s["tip_z"], prev["tip_z"])
@@ -338,6 +509,115 @@ def _self_test():
     above["tip_z"] -= 80
     check_("sideways move too low -> flagged", not check(steps, info, cell, table),
            above["problems"])
+    # --- bins: 120 mm square, bin D at (-433.1, -498.5) ---------------------------
+    Xc = X.copy()
+    Xc[:3, 3] = [-75.8, -75.9, 34.4]          # the calibrated camera: across the jaws
+
+    def Rrpy(rx, ry, rz):
+        cx, sx = math.cos(math.radians(rx)), math.sin(math.radians(rx))
+        cy, sy = math.cos(math.radians(ry)), math.sin(math.radians(ry))
+        cz, sz = math.cos(math.radians(rz)), math.sin(math.radians(rz))
+        return (np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
+                @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+                @ np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]]))
+
+    cellb = load_cell()
+    cellb["bin_wall_top_mm"] = 150.0
+    cellb["workspace"] = {"x_mm": [-750.0, -50.0], "y_mm": [-560.0, 450.0],
+                          "flange_z_mm": [120.0, 600.0]}          # as approved 2026-12-14
+    bD = [-433.1, -498.5, 322.1, 180.0, 0.0, 86.7]
+    for k in "ABCD":
+        cellb["bins"][k] = {"flange": bD}
+    case = {"id": 7, "class": "rdkx5_case", "bin": "C", "base_mm": {"z_top": table + 70}}
+    gc = {"x": -480.0, "y": -40.0, "z": table + 50, "approach_z": table + 130, "rz_deg": -14.3,
+          "jaw_deg": 30.7, "open_mm": 40.0, "rule": "across",
+          "obj": {"length_mm": 126.0, "axis_deg": 120.7, "reach_mm": 64.0, "body_dir_deg": 0.0,
+                  "body_off_mm": 0.0}}
+    st, inf = sequence(case, gc, [case], cellb, table, tcp, low_start, Xc)
+    tb = next(x for x in st if x["step"] == "to bin")
+    axis_at_bin = (120.7 + (tb["flange"][5] - gc["rz_deg"])) % 180.0
+    check_("RDK X5 case (126 mm): turned onto the bin's diagonal",
+           inf["placement"]["mode"] == "diagonal" and min(abs(axis_at_bin - 45), abs(axis_at_bin - 135)) < 1e-6
+           and check(st, inf, cellb, table), "long axis at the bin %.1f deg" % axis_at_bin)
+
+    rul = {"id": 8, "class": "ruler", "bin": "D", "base_mm": {"z_top": table + 34}}
+    gr_ = {"x": -410.0, "y": -30.0, "z": table + 17, "approach_z": table + 97, "rz_deg": 75.7,
+           "jaw_deg": 120.7, "open_mm": 40.0, "rule": "across",
+           "obj": {"length_mm": 244.0, "axis_deg": 30.7, "reach_mm": 123.0, "body_dir_deg": 0.0,
+                   "body_off_mm": 0.0}}
+    st, inf = sequence(rul, gr_, [rul], cellb, table, tcp, low_start, Xc)
+    good = check(st, inf, cellb, table)
+    tilt = [x for x in st if x["step"].startswith("tilt")]
+    P = np.array(tilt[0]["tip"])
+    held = max(np.linalg.norm(np.array(x["flange"][:3]) + Rrpy(*x["flange"][3:]) @ [0, 0, tcp] - P)
+               for x in tilt)
+    Rn = Rrpy(*tilt[-1]["flange"][3:])
+    jb = math.radians(inf["placement"]["jaw_deg"])
+    across = np.array([-math.sin(jb), math.cos(jb), 0.0])        # the ruler's long axis
+    hang = Rn @ R_down(inf["placement"]["rz"]).T @ across          # where it points now
+    want = math.degrees(math.atan2(498.5, 433.1))
+    off = np.array(inf["tilt"]["flange_offset_mm"])
+    check_("ruler (244 mm): tipped in hanging, fingertips held",
+           inf["placement"]["mode"] == "tilt" and good and len(tilt) == 9 and held < 1e-6
+           and abs(abs(hang[2]) - 1.0) < 1e-6,
+           "fingertips moved %.1e mm; hanging axis %s" % (held, np.round(hang, 3)))
+    check_("ruler: flange horizontal toward the robot, camera above it",
+           abs(off[2]) < 1e-6 and abs(wrap(math.degrees(math.atan2(off[1], off[0])) - want)) < 1e-6
+           and inf["tilt"]["camera_above_flange_mm"] > 50,
+           "flange offset %s, camera %.0f mm above the flange" % (
+               np.round(off, 1), inf["tilt"]["camera_above_flange_mm"]))
+    names = [x["step"] for x in st]
+    rel = names.index("release")
+    check_("ruler: let go right after tipping, at the tilt height (no lowering)",
+           names[rel - 1] == "tilt 9/9" and "lower" not in names and "up" not in names
+           and abs(tilt[-1]["tip_z"] - 123 - (table + 150 + 40)) < 1e-6,
+           "fingertips %.0f mm above the table, ruler end %.0f" % (
+               tilt[-1]["tip_z"] - table, tilt[-1]["tip_z"] - 123 - table))
+    rr = [Rrpy(*x["flange"][3:]) for x in tilt]
+    check_("ruler: tilt poses round-trip through rx, ry, rz",
+           all(np.allclose(Rrpy(*rpy(R)), R) for R in rr), "")
+
+    ban = {"id": 9, "class": "banana", "bin": "B", "base_mm": {"z_top": table + 35}}
+    # jaws across the stalk at 152 deg; the camera's side of the jaws at rz = 152 - 45
+    jaw = 152.0
+    rz_b = wrap(jaw - 45.0)
+    perp = np.array([-math.sin(math.radians(jaw)), math.cos(math.radians(jaw))])
+    cam_side = np.sign((R_down(rz_b) @ Xc[:3, 3])[:2] @ perp)
+    away = math.degrees(math.atan2(*(-cam_side * perp)[::-1]))
+    gb2 = {"x": -345.0, "y": -69.0, "z": table + 15, "approach_z": table + 95, "rz_deg": rz_b,
+           "jaw_deg": jaw, "open_mm": 40.0, "rule": "stem",
+           "obj": {"length_mm": 150.0, "axis_deg": 60.0, "reach_mm": 150.0,
+                   "body_dir_deg": away, "body_off_mm": 70.0}}
+    st, inf = sequence(ban, gb2, [ban], cellb, table, tcp, low_start, Xc)
+    check_("banana, camera away from its body: tipped body-down",
+           inf["placement"]["mode"] == "tilt" and check(st, inf, cellb, table)
+           and inf["tilt"]["camera_above_flange_mm"] > 50, inf["placement"]["why"])
+    gb3 = dict(gb2, obj=dict(gb2["obj"], body_dir_deg=away + 180.0))
+    st, inf = sequence(ban, gb3, [ban], cellb, table, tcp, low_start, Xc)
+    check_("banana, camera on its body's side: onto the diagonal instead",
+           inf["placement"]["mode"] == "diagonal", inf["placement"]["why"])
+    # a mug held by its handle: its centre 49 mm from the grasp point, so the
+    # fingertips go 49 mm off the bin's centre, the mug centred over it
+    mugA = {"id": 10, "class": "cup", "bin": "A", "base_mm": {"z_top": table + 70}}
+    gm = {"x": -471.6, "y": -183.5, "z": table + 45, "approach_z": table + 125, "rz_deg": 76.1,
+          "jaw_deg": 120.5, "open_mm": 40.0, "rule": "handle",
+          "obj": {"length_mm": 94.0, "axis_deg": 30.0, "reach_mm": 85.0,
+                  "body_dir_deg": 30.5, "body_off_mm": 49.0}}
+    st, inf = sequence(mugA, gm, [mugA], cellb, table, tcp, low_start, Xc)
+    tb = next(x for x in st if x["step"] == "to bin")
+    turn = tb["flange"][5] - gm["rz_deg"]
+    cen = np.array(tb["tip"][:2]) + 49.0 * unit2(30.5 + turn)
+    check_("mug by its handle: its centre over the bin's, fingertips 49 mm aside",
+           np.allclose(cen, bD[:2]) and check(st, inf, cellb, table),
+           "mug centre %s, bin %s" % (np.round(cen, 1), bD[:2]))
+    # start view right above the object: a side view first, 120 mm away
+    above_start = look_pose((-410.0, -30.0), table, 75.7, Xc, 333.0)
+    st, inf = sequence(rul, gr_, [rul], cellb, table, tcp, above_start, Xc)
+    names = [x["step"] for x in st]
+    sv = next((x for x in st if x["step"] == "side view"), None)
+    check_("start view above the object -> side view and dwell before the look",
+           sv is not None and names.index("side view") + 2 == names.index("look")
+           and check(st, inf, cellb, table), names[:5])
     print("self-test", "passed" if ok else "FAILED")
     return ok
 

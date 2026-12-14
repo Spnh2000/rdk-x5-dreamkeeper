@@ -26,6 +26,15 @@ and the direction of the long side; for cups the mug body (largest circle
 inside, handle ignored). The pose is used only if the arm state is fresh, the
 arm stands still and came to rest before the frame was taken.
 
+Height: measured when the object has been seen from two arm rests (e.g. home
+and the bridge's look pose straight above it): the sorter keeps each stable
+object's outline and the arm pose per rest (the last MAX_RESTS); for an
+object seen before (same class, within VIEW_MATCH_MM, camera at least
+MIN_BASELINE_MM away) camera_model.height_from_views finds the height where
+the views' footprints agree. With an agreement (IoU) of at least
+MIN_HEIGHT_IOU that height is used, else the class height (heights_mm; dark
+cups cup_dark_height_mm) is the guess. Measured once per object and rest.
+
 Graspable = stable, box not touching the image border (border_px: the object
 is cut, look again from a better pose), position known, and cases and ruler
 standing or lying the right way: their width on the table at most
@@ -85,6 +94,10 @@ BOARD_THICKNESS_MM = 5.0    # calibration board with its plate: table = board su
 STILL_BEFORE_FRAME_NS = 100_000_000   # the arm must have rested this long before the frame
 ARM_MAX_AGE_S = 0.5
 GRASP_REUSE_S = 0.5
+MAX_RESTS = 4             # arm rests whose views are kept for height measurement
+VIEW_MATCH_MM = 50.0      # same object in another view: same class, within this
+MIN_BASELINE_MM = 50.0    # cameras at least this far apart
+MIN_HEIGHT_IOU = 0.6      # footprints from the views must agree this well
 
 
 def iou(a, b):
@@ -241,6 +254,8 @@ class Sorter(Node):
         self.geom = {}                      # track id -> shape on the table, for grasp planning
         self.grasp_cache = {}               # track id -> (arm rest start, time, plan)
         self.fp_cache = {}                  # track id -> ((arm rest start, height), time, base, geom)
+        self.views = collections.OrderedDict()  # arm rest start -> {"pose", "objs": {id: view}}
+        self.h_meas = {}                    # (arm rest start, track id) -> (h, iou, views) or None
         self.n_msgs, self.t_last_msg, self.t_rate = 0, None, time.monotonic()
         self.rate, self.header = 0.0, None
         self.arm, self.arm_t = None, None
@@ -336,6 +351,48 @@ class Sorter(Node):
         self.geom[tid] = geo
         return out
 
+    def remember(self, rest, pose, tid, cls, outline, base):
+        """Keep this rest's view of a stable object (latest outline)."""
+        v = self.views.get(rest)
+        if v is None:
+            v = self.views[rest] = {"pose": list(pose), "objs": {},
+                                    "cam": self.cam.T_base_camera(pose)[:3, 3]}
+            while len(self.views) > MAX_RESTS:
+                self.views.popitem(last=False)
+        v["objs"][tid] = {"cls": cls, "outline": np.asarray(outline, float).copy(),
+                          "xy": (base["x"], base["y"])}
+
+    def measure_height(self, rest, pose, tid, cls, outline, base, h_class):
+        """Height from this view and earlier ones of the same object, once per
+        object and rest; None in h_meas if there is no other view or the views
+        do not agree."""
+        cam = self.views[rest]["cam"]
+        views = [(outline, pose)]
+        for r, v in self.views.items():
+            if r == rest or np.linalg.norm(v["cam"] - cam) < MIN_BASELINE_MM:
+                continue
+            near = [o for o in v["objs"].values() if o["cls"] == cls and math.hypot(
+                o["xy"][0] - base["x"], o["xy"][1] - base["y"]) < VIEW_MATCH_MM]
+            if near:
+                o = min(near, key=lambda o: math.hypot(o["xy"][0] - base["x"],
+                                                       o["xy"][1] - base["y"]))
+                views.append((o["outline"], v["pose"]))
+        if len(views) < 2:
+            return                          # try again when a view is added
+        t0 = time.monotonic()
+        h, q = self.cam.height_from_views(views, self.table_z)
+        ok = h is not None and q >= MIN_HEIGHT_IOU
+        self.h_meas[(rest, tid)] = (h, q, len(views)) if ok else None
+        self.get_logger().info("height of %s #%d: %s from %d views (agreement %.2f, %.0f ms); "
+                               "class height %s" % (
+                                   cls, tid, "%.1f mm" % h if h is not None else "none",
+                                   len(views), q, 1000 * (time.monotonic() - t0),
+                                   "%.0f" % h_class if h_class is not None else "none")
+                               + ("" if ok else ": not used"))
+        if len(self.h_meas) > 200:
+            for k in list(self.h_meas)[:100]:
+                del self.h_meas[k]
+
     def evaluate(self, tr):
         p, d = self.p, tr.det
         cls, a, box = tr.cls, d["attrs"], d["box"]
@@ -345,7 +402,11 @@ class Sorter(Node):
                      or box[3] >= p["image_height"] - b)
         base = None
         pose, no_pos = self.arm_pose_for(d["stamp_ns"])
-        h = self.height(cls, tr)
+        h = h_class = self.height(cls, tr)
+        rest = self.arm.get("still_since_ns") if self.arm and self.arm.get("still") else None
+        meas = self.h_meas.get((rest, tr.id)) if rest else None
+        if meas:
+            h = meas[0]
         if pose is not None:
             if stable:
                 # while the arm stays at rest a footprint is reused for GRASP_REUSE_S:
@@ -368,6 +429,10 @@ class Sorter(Node):
                 if not np.isnan(rough).any():
                     self.geom[tr.id] = {"id": tr.id, "class": cls, "z_top": self.table_z + h,
                                         "poly": rough}
+        if base is not None and rest and stable and len(d["outline"]) >= 3:
+            self.remember(rest, pose, tr.id, cls, d["outline"], base)
+            if (rest, tr.id) not in self.h_meas:
+                self.measure_height(rest, pose, tr.id, cls, d["outline"], base, h_class)
         too_wide = base is not None and base["width"] > self.max_width.get(cls, math.inf)
         why = [w for w, bad in (("not stable", not stable), ("at image border", at_border),
                                 (no_pos, stable and base is None),
@@ -382,6 +447,10 @@ class Sorter(Node):
                 "seen": sum(tr.hits), "stable": stable, "graspable": not why, "why_not": why,
                 "box": [round(v) for v in box], "brightness": round(tr.mean_y()),
                 "base_mm": base, "grasp": None,
+                "height": None if h is None else {
+                    "mm": round(h, 1), "src": "measured" if meas else "class",
+                    "iou": round(meas[1], 2) if meas else None,
+                    "views": meas[2] if meas else 1},
                 "grasp_px": {k: round(v, 1) for k, v in grasp.items()}}
 
     def plan_grasps(self):

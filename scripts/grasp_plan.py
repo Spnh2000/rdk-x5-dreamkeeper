@@ -14,11 +14,14 @@ sits at -135 deg, 34 mm below the flange face).
 Rules (input: the object's footprint from camera_model.footprint):
   rpi_case, rdkx5_case, ruler  "across": at the footprint centre, the jaws
       across the long side, fingertips depth_mm below the top.
-  cup  "rim": one finger inside the mug, one outside, on the rim (mug body
-      circle less half the wall), the jaws radial, fingertips depth_mm below
-      the rim. Round the rim at least handle_keepout_deg away from the handle
-      (the footprint point farthest from the body centre); of the free
-      places, the one with the least wrist turn.
+  cup  "handle": the handle is the footprint point farthest from the mug
+      body's centre (more than handle_min_mm outside the body circle). The
+      jaws close across it (tangential), on its outer bar (handle_in_mm in
+      from its outer edge, several tried), fingertips depth_mm["cup_handle"]
+      below the rim: as deep as the gripper body stays above the rim, which
+      it partly covers. Both fingers must clear the mug body, and the handle
+      must fit between the open fingers. No handle seen: not graspable.
+      (The older "rim" rule, one finger inside the mug, is still here.)
   banana  "stem": the outline projected at the stalk height (stem_z_mm),
       opened with a disc as wide as stem_max_mm: the largest piece the
       opening removes is the stalk; on it, as near the body as the finger
@@ -39,7 +42,14 @@ the objects.
 Flange pose: fingertips + tcp_len_mm straight up, rx 180, ry 0, and rz so the
 jaws line up. Two rz do (the jaws are symmetric; the camera ends up on
 opposite sides): the one nearer the current rz, the other if the camera
-would touch something.
+would touch something. For the banana the camera goes on the side away from
+the banana's body first: tipped body-down over a bin (scripts/pick_plan.py),
+the camera then ends up above the flange.
+
+Each plan also gives the object's size for the bin ("obj"): length_mm and
+axis_deg (longest extent of the footprint and its direction), reach_mm
+(farthest footprint point from the grasp point) and body_dir_deg /
+body_off_mm (from the grasp point to the footprint's centre).
 
     python3 grasp_plan.py          # self-test on a synthetic scene
 """
@@ -52,13 +62,15 @@ import numpy as np
 PARAMS = {
     "open_mm": 40.0, "finger_t_mm": 5.0, "finger_w_mm": 20.0, "finger_len_mm": 30.0,
     "body_r_mm": math.hypot(35.0, 50.0) / 2, "margin_mm": 3.0, "cup_wall_mm": 5.0,
-    "handle_keepout_deg": 60.0, "stem_z_mm": 15.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0,
+    "handle_keepout_deg": 60.0, "handle_min_mm": 8.0, "handle_in_mm": (5.0, 7.0, 9.0, 11.0),
+    "stem_z_mm": 15.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0,
     "approach_mm": 80.0, "jaw_flange_deg": -45.0, "tcp_len_mm": 128.6,
     # camera centre in the flange frame (calibration; the sorter passes its own), size
     "cam_flange_mm": (-75.8, -75.9, 34.4), "cam_r_mm": 25.0, "cam_below_mm": 10.0,
-    "depth_mm": {"rpi_case": 20.0, "rdkx5_case": 20.0, "ruler": 17.0, "cup": 20.0},
+    "depth_mm": {"rpi_case": 20.0, "rdkx5_case": 20.0, "ruler": 17.0, "cup": 20.0,
+                 "cup_handle": 25.0},
 }
-RULE = {"rpi_case": "across", "rdkx5_case": "across", "ruler": "across", "cup": "rim",
+RULE = {"rpi_case": "across", "rdkx5_case": "across", "ruler": "across", "cup": "handle",
         "banana": "stem"}
 NARROW_SIDE_MM = {"rpi_case": 25.0, "rdkx5_case": 25.0, "ruler": 20.0}   # real, measured
 
@@ -195,6 +207,40 @@ def candidates_rim(o, p):
     return out, (1,), None
 
 
+def candidates_handle(o, p):
+    """Places on the mug's handle: jaws across it, on its outer bar."""
+    cx, cy, r = o["circle"]
+    c = np.array([cx, cy])
+    poly = np.asarray(o["poly"], float)
+    d = np.hypot(*(poly - c).T)
+    if d.max() <= r + p["handle_min_mm"]:
+        return [], (), "no handle seen (nothing sticks out of the mug body)"
+    # the handle: the outer half of what sticks out, near the farthest point (a mug
+    # seen off-centre has a footprint a few mm wider than its inscribed circle all
+    # round: 2026-12-14 that counted as a 75 mm "handle")
+    far_dir = math.atan2(*(poly[d.argmax()] - c)[::-1])
+    ang = np.arctan2(poly[:, 1] - c[1], poly[:, 0] - c[0])
+    near = np.abs((ang - far_dir + math.pi) % (2 * math.pi) - math.pi) < math.radians(50)
+    part = poly[near & (d > r + 0.5 * (d.max() - r))]
+    phi = math.degrees(math.atan2(*(part.mean(0) - c)[::-1]))
+    psi = phi + 90.0                              # jaws across the handle
+    u, v = unit(phi), unit(psi)
+    outer = float(((part - c) @ u).max())         # the handle's outer edge
+    width = float(np.ptp((part - c) @ v)) if len(part) >= 2 else 0.0
+    if width > p["open_mm"] - 2 * p["margin_mm"]:
+        return [], (), "handle %.0f mm wide, the fingers open %.0f" % (width, p["open_mm"])
+    ang = np.radians(np.arange(0, 360, 10))
+    body = np.stack([cx + r * np.cos(ang), cy + r * np.sin(ang)], 1)
+    hu, hv = p["finger_t_mm"] / 2 + p["margin_mm"], p["finger_w_mm"] / 2 + p["margin_mm"]
+    z = o["z_top"] - p["depth_mm"]["cup_handle"]
+    out = []
+    for back in p["handle_in_mm"]:
+        g = c + (outer - back) * u
+        if not any(box_hits(f, psi, hu, hv, body) for f in fingers(g, psi, p)):
+            out.append((g, psi, z))
+    return out, (), None if out else "fingers would touch the mug body beside the handle"
+
+
 def candidates_stem(o, p, table_z, res=1.0):
     """Places along the banana's stalk: the outline at the stalk height, opened
     with a disc as wide as stem_max_mm; what the opening removes is narrower
@@ -248,6 +294,8 @@ def plan(target, others, p, table_z, current_rz):
         cands, own, why = candidates_across(target, p)
     elif rule == "rim":
         cands, own, why = candidates_rim(target, p)
+    elif rule == "handle":
+        cands, own, why = candidates_handle(target, p)
     elif rule == "stem":
         cands, own, why = candidates_stem(target, p, table_z)
     else:
@@ -256,6 +304,13 @@ def plan(target, others, p, table_z, current_rz):
     tries = [(g, psi, z, rz) for g, psi, z in cands for rz in wrists(psi, p, current_rz)]
     if rule == "rim":                       # any place round the rim: least wrist turn first
         tries.sort(key=lambda t: turn(t[3]))
+    if rule == "stem" and not math.isnan(p["tcp_len_mm"]):
+        # same order of places along the stalk; of each place's two wrist turns, the
+        # one with the camera away from the banana's body first
+        cen = poly_centre(target["poly"])
+        tries = [t for k, (g, psi, z) in enumerate(cands) for t in sorted(
+            [(g, psi, z, rz) for rz in wrists(psi, p, current_rz)],
+            key=lambda t: -float(np.hypot(*(camera_at(t[0], t[2], t[3], p)[0] - cen))))]
     first_block = None
     for g, psi, z, rz in tries:
         block = blocked(g, psi, z, rz, target, others, p, own)
@@ -268,9 +323,33 @@ def plan(target, others, p, table_z, current_rz):
                 out["jaw_gap_mm"] = (p["open_mm"] - NARROW_SIDE_MM[target["class"]]) / 2
             if not math.isnan(p["tcp_len_mm"]):
                 out["flange"] = [out["x"], out["y"], out["z"] + p["tcp_len_mm"], 180.0, 0.0, rz]
+            out["obj"] = extent(target["poly"], g)
             return out
         first_block = first_block or block
     return {"rule": rule, "why": why or first_block or "no place to grasp"}
+
+
+def poly_centre(poly):
+    """Area centre of a polygon (x, y)."""
+    m = cv2.moments(np.asarray(poly, np.float32).reshape(-1, 1, 2))
+    if abs(m["m00"]) < 1e-9:
+        return np.asarray(poly, float).mean(0)
+    return np.array([m["m10"] / m["m00"], m["m01"] / m["m00"]])
+
+
+def extent(poly, g):
+    """Size of the object for the bin, from its footprint and the grasp point."""
+    poly = np.asarray(poly, float)
+    c = poly_centre(poly)
+    w, vec = np.linalg.eigh(np.cov((poly - c).T))
+    axis = vec[:, int(np.argmax(w))]
+    proj = (poly - c) @ axis
+    off = c - np.asarray(g, float)
+    return {"length_mm": float(np.ptp(proj)),
+            "axis_deg": float(math.degrees(math.atan2(axis[1], axis[0])) % 180.0),
+            "reach_mm": float(np.hypot(*(poly - np.asarray(g, float)).T).max()),
+            "body_dir_deg": float(math.degrees(math.atan2(off[1], off[0]))),
+            "body_off_mm": float(np.hypot(*off))}
 
 
 # --- self-test -------------------------------------------------------------------
@@ -325,10 +404,24 @@ def _self_test():
     mug = {"id": 3, "class": "cup", "x": -200.0, "y": -100.0, "z_top": table + 70,
            "circle": [-200.0, -100.0, 32.0], "poly": poly, "yaw_deg": 0.0}
     g = plan(mug, [], p, table, 0.0)
-    phi = math.degrees(math.atan2(g["y"] + 100, g["x"] + 200))
-    check("mug: on the rim, >= 60 deg from the handle",
-          abs(math.hypot(g["x"] + 200, g["y"] + 100) - 29.5) < 1e-6 and abs(wrap(phi)) >= 60, g)
-    check("mug: 20 mm below the rim", abs(g["z"] - (table + 50)) < 1e-6, g["z"])
+    check("mug: on the handle's outer bar, jaws across it",
+          g.get("rule") == "handle" and abs(g["y"] + 100) < 1.0 and 44 <= g["x"] + 200 <= 50
+          and abs(wrap(2 * (g["jaw_deg"] - 90)) / 2) < 3, g)
+    check("mug: 25 mm below the rim (gripper body above it)",
+          abs(g.get("z", 0) - (table + 45)) < 1e-6, g.get("z"))
+    g2 = plan(dict(mug, poly=body), [], p, table, 0.0)
+    check("mug without a handle -> not graspable", "why" in g2 and "handle" in g2["why"],
+          g2.get("why"))
+    old = RULE["cup"]
+    RULE["cup"] = "rim"
+    try:
+        g3 = plan(mug, [], p, table, 0.0)
+    finally:
+        RULE["cup"] = old
+    phi = math.degrees(math.atan2(g3["y"] + 100, g3["x"] + 200))
+    check("mug, rim rule: >= 60 deg from the handle",
+          abs(math.hypot(g3["x"] + 200, g3["y"] + 100) - 29.5) < 1e-6 and abs(wrap(phi)) >= 60,
+          g3)
 
     # banana: curved body 38 mm wide, a 12 mm stalk 32 mm long at one end, a tapered tip
     s = np.arange(-90, 91, 2.0)

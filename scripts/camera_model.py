@@ -172,6 +172,59 @@ class CameraModel:
                 "area": float(area),
                 "polygon": cv2.approxPolyDP(c, 1.0, True).reshape(-1, 2) * res + lo}
 
+    def height_from_views(self, views, z_table, h_lo=5.0, h_hi=160.0, step=2.0, res=1.0):
+        """Height of an upright object's top above the table, from its outline
+        seen from two or more arm poses: views = [(outline pixels, flange pose)].
+        For each trial height h, each view's footprint (outline on the plane at
+        z_table + h AND on the table, as in footprint()) is drawn on one grid;
+        at the right h the views agree (they all show the same footprint), at a
+        wrong one they are shifted against each other. Returns (h, iou) at the
+        best agreement (coarse steps, then 0.5 mm), or (None, 0.0)."""
+        rays = []
+        for outline, pose in views:
+            T = self.T_base_camera(pose)
+            rays.append((T[:3, 3], self.rays(np.asarray(outline, np.float64).reshape(-1, 2))
+                         @ T[:3, :3].T))
+
+        def on(o, d, z):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                s_ = (z - o[2]) / d[:, 2]
+            return None if not (s_ > 0).all() else (o + d * s_[:, None])[:, :2]
+
+        def iou(h):
+            polys = []
+            for o, d in rays:
+                top, base = on(o, d, z_table + h), on(o, d, z_table)
+                if top is None or base is None:
+                    return 0.0
+                polys.append((top, base))
+            allp = np.concatenate([q for pair in polys for q in pair])
+            lo = allp.min(0) - 2
+            w, hh = (np.ceil((allp.max(0) + 2 - lo) / res).astype(int) + 1).tolist()
+            if w * hh > 2_000_000:
+                return 0.0
+            inter = union = None
+            for top, base in polys:
+                a = np.zeros((hh, w), np.uint8)
+                b = np.zeros((hh, w), np.uint8)
+                cv2.fillPoly(a, [np.round((top - lo) / res).astype(np.int32)], 1)
+                cv2.fillPoly(b, [np.round((base - lo) / res).astype(np.int32)], 1)
+                m = a & b
+                inter = m if inter is None else inter & m
+                union = m if union is None else union | m
+            u = int(union.sum())
+            return float(inter.sum()) / u if u else 0.0
+
+        hs = np.arange(h_lo, h_hi + 1e-9, step)
+        sc = [iou(h) for h in hs]
+        k = int(np.argmax(sc))
+        if sc[k] <= 0.0:
+            return None, 0.0
+        fine = np.arange(max(h_lo, hs[k] - step), min(h_hi, hs[k] + step) + 1e-9, 0.5)
+        fs = [iou(h) for h in fine]
+        j = int(np.argmax(fs))
+        return float(fine[j]), float(fs[j])
+
 
 def _self_test(calib_dir):
     """A 25 x 94 x 66 mm box standing on the table, seen from the calibration
@@ -195,6 +248,24 @@ def _self_test(calib_dir):
               f"yaw {fp['yaw_deg']:.1f} deg, centre off by "
               f"{np.linalg.norm(np.array(fp['centre']) - centre):.1f} mm "
               f"(top plane only: {naive['length']:.1f} x {naive['width']:.1f} mm)")
+
+    # height from two views: home and the look pose straight above the object
+    home = [-309.8, -92.8, 358.8, -179.4, 1.2, 44.6]
+    for (sx, sy, h, yaw, xy) in ((25, 97, 63, 20, (-395.0, 57.0)), (22, 126, 70, 116, (-480.0, -115.0)),
+                                 (20, 244, 34, 30, (-410.0, -30.0)), (40, 40, 95, 0, (-350.0, -55.0))):
+        R = rot("z", yaw)[:2, :2]
+        corners = np.array([[a_ * sy / 2, b_ * sx / 2] for a_, b_ in
+                            ((-1, -1), (1, -1), (1, 1), (-1, 1))]) @ R.T + xy
+        pts3 = np.array([[x, y, z] for z in (z_table, z_table + h) for x, y in corners])
+        Rl = rot("z", 45.0)[:3, :3]
+        look = [xy[0] + 70.0, xy[1] + 70.0, 361.7, 180.0, 0.0, 45.0]   # about straight above
+        views = []
+        for pose in (home, look):
+            px = cam.to_pixels(pts3, pose)
+            views.append((cv2.convexHull(px.astype(np.float32)).reshape(-1, 2), pose))
+        est, q = cam.height_from_views(views, z_table)
+        print(f"height from home + look: {sx}x{sy} box {h:.0f} mm tall -> {est:.1f} mm "
+              f"(IoU {q:.2f})")
 
 
 if __name__ == "__main__":
