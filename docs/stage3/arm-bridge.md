@@ -55,8 +55,9 @@ The steps come from `scripts/pick_plan.py`; the flange points straight down
 | up | straight up again | 10 % |
 | home | taught home pose | 20 % |
 
-**Speeds** are percent of the FR5's top speed: 100 % is about 480 mm/s at
-global speed 100 % (first motion test: 5 % gave 24 mm/s). The pendant's
+**Speeds** are percent of the FR5's top speed: 100 % is about 1000 mm/s at
+global speed 100 % (measured 2026-12-14; an earlier estimate of 480 mm/s, from
+the first motion test, was wrong). The pendant's
 global speed for automatic mode scales every move: on 2026-12-14 it was
 10 %, later 5 %, so a 20 % move ran at about 10 mm/s and the 5 % "down"
 move at about 2.5 mm/s. The work cell caps every step at 30 %.
@@ -91,7 +92,7 @@ varies the matching choice, one at a time (up to 24 plans, about 1 s each):
 | side view | its direction round the object: 0, ±45, ±90, ±135, 180°; last: no side view (the height then stays the class height) |
 | look | the look pose's wrist turn: 0, 180, ±90° (it only needs the camera above the object; the wrist turns back on the way to "above") |
 | above, down, lift (or look after its turns) | the other wrist turn of the same grasp (the jaws are symmetric; the grasp planner gives it as `rz_alt` when the camera stays clear there) |
-| to bin, lower, up, home | the object turned 180° at the bin (flat or on the diagonal, either way fits; for "home" the wrist then ends nearer the home pose's turn) |
+| to bin, lower, up, home | the object turned 180° at the bin (flat, diagonal or dropped, either way fits; for "home" the wrist then ends nearer the home pose's turn); also when a check (the work-cell box) fails there; still refused: the other wrist turn for the whole pick, and the bin turn again |
 | tilt, untilt | the hanging end's direction: 0, ±30, ±60° from the robot's |
 
 Checked 2026-12-14 against the controller, for every graspable object in the
@@ -187,8 +188,10 @@ is read from `~/.config/dreamkeeper/fr5.env` on the laptop (`FR5_IP`,
 `FR5_LOCAL_IP`), not from this repo.
 
 The loop checks readiness, lists what it sees (each object of the classes:
-pickable, or why not), and waits for "go" typed in the terminal. Then, from
-home, one object after another:
+pickable, or why not), and waits for "go" typed in the terminal. Then, one
+object after another, looking from home first and then from the other taught
+views (`teach_pose.py view_2`, e.g. over the strip of table at the edge of the
+home view) until one shows something pickable:
 
 1. after the view settled (3.5 s at rest: stable objects, measured heights),
    the next pickable object (the sorter's choice first)
@@ -196,10 +199,21 @@ home, one object after another:
    the IK (else the object is skipped)
 3. the pick and place as above, ending at home
 
-A missed grasp (fingers fully closed) is tried once more, then skipped. Any
-other stop (watchdog, controller error, an object dropping while carried, a
-refused move) ends the loop with the arm standing where it is. Ctrl+C stops
-the arm. The loop ends when, twice 3 s apart, nothing pickable is left; it
+Recoverable failures do not end the loop: a missed grasp (fingers fully
+closed), an object dropping out while carried (the watchdog stops the arm),
+a plan that does not pass, or one rejected after the closer look. The arm
+goes back home (straight up if low, upright if tipped, the wrist turned in
+place whichever way the IK accepts), looks again and tries again: up to 3
+times per object, then the object is set aside; when nothing else is left,
+the set-aside objects get one more round (things may have moved); 15
+failures in one run stop it. Safety stops end the loop with the arm standing
+where it is: controller error or collision, e-stop, safety stop, stale arm
+state, the watchdog's speed, path or table limits, a gripper fault, a move
+the controller refuses. Ctrl+C stops the arm.
+
+The loop is plain Python, not an explicit state machine: each pick is the
+planner's list of steps, run in order; failures are exceptions sorted into
+recoverable (retry from home) and safety stops. The loop ends when, twice 3 s apart, nothing pickable is left; it
 then lists what was sorted, what was skipped and why, and what is still on
 the table and why it is not pickable (for example "at image border": move it
 into view and run again).
@@ -397,6 +411,33 @@ bin C.
      home) was ready but not used to the end.
    - Result: with flat pads, a banana held by its stalk gets off the table
      and over the bin, but not reliably into it. Not used in the demo.
+
+10. **Sorting loop, 2026-12-14** (`pick_run.py --loop`):
+    - first run at global speed 5 %: too slow (about 4 minutes a pick); stopped
+      by the operator while carrying the RDK X5 case. Step speeds raised to
+      travel 30, lift / bin / approach 20, down 10 %. `--place-held` finished
+      that placement.
+    - the speed figures were off by 2: 100 % MoveL at global 100 % is about
+      1000 mm/s on this FR5 (not 480): 20 % moves at global 5 % peaked at
+      10-12 mm/s, a 30 % move at global 50 % reached 125 mm/s and the
+      watchdog (limit computed with 480) stopped it. Fixed in `pick_run.py`.
+      Global speed set to 25 %: travel about 75 mm/s, down about 25 mm/s.
+    - at 25 %: ruler to D (tipped, released at the tilt height) 56 s, Pi case
+      to C 37 s; a mug held by its handle would have put the fingertips 16 mm
+      outside the work-cell box over bin A (now: the object turned 180° at
+      the bin); then banana to B (75 s), Pi case to C, Pi case to C (45 s
+      each), 170 s for three. Skipped: a banana that could not be tipped, a
+      mug whose bin move had no IK solution (now: the other wrist turn).
+    - the banana is now dropped, not tipped (operator): centred over bin B,
+      turned onto its diagonal, straight down 50 mm, open.
+    - next run: Pi case to C (69 s); the banana's stalk end was missed twice
+      (fingers closed past it), then skipped; a mug 33 cm from the robot base
+      had no IK solution for coming down on its handle. The way home after a
+      miss needed a 170° wrist turn the wrist joint could not do the short
+      way: the move home now turns the wrist in place first, whichever way
+      round the IK accepts (here -190°: J6 from -137° to +53°).
+    - the banana is now gripped in the middle of its stalk (operator), not at
+      its free end.
 
 **Speed readings:** the state stream's global speed for automatic mode read
 0.10 and later 0.05, but the moves ran at the same speed both times (20 %

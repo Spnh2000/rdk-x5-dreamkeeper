@@ -24,9 +24,11 @@ Rules (input: the object's footprint from camera_model.footprint):
       (The older "rim" rule, one finger inside the mug, is still here.)
   banana  "stem": the outline projected at the stalk height (stem_z_mm),
       opened with a disc as wide as stem_max_mm: the largest piece the
-      opening removes is the stalk; on it, at its free end (stem_tip_mm from
-      the tip; operator's choice 2026-12-14, after a grasp near the body let
-      the banana twist out), places nearer the body after that.
+      opening removes is the stalk; on it, the middle first (halfway between
+      the body and the tip; operator's choice 2026-12-14: near the body the
+      banana twisted out, at the very end the fingers slipped past it), then
+      places further from the middle, as long as the finger pads clear the
+      body and stay stem_tip_mm from the tip.
 
 Clearance: each finger box (finger_t_mm along the jaws, finger_w_mm across,
 plus margin_mm) must not touch any object whose top is above the fingertips;
@@ -282,8 +284,10 @@ def candidates_stem(o, p, table_z, res=1.0):
         if c is None or a is None or b is None or np.allclose(a, b):
             continue
         psi = (math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) + 90.0) % 180.0
-        out.append((c, psi, table_z + p["stem_z_mm"]))
-    out.reverse()                                   # the stalk's free end first
+        out.append((abs(at - d.max() / 2.0), (c, psi, table_z + p["stem_z_mm"])))
+    # the middle of the stalk first (operator 2026-12-14: near the body the banana
+    # twisted out, at the very end the fingers slipped past it twice)
+    out = [cand for _, cand in sorted(out, key=lambda t: t[0])]
     return out, (0, 1), None if out else "no stem"
 
 
@@ -444,8 +448,8 @@ def _self_test():
     g = plan(banana, [], p, table, 0.0)
     stalk_end = (np.array([[90.0, 0.004 * 90 ** 2]]) @ rot.T + [-400, -50])[0]
     d = math.hypot(g["x"] - stalk_end[0], g["y"] - stalk_end[1]) if "x" in g else -1
-    check("banana: at the stalk's free end (8-12 mm from it), fingertips 14 mm up",
-          "x" in g and 6 <= d <= 12 and abs(g["z"] - (table + 14)) < 1e-6,
+    check("banana: in the middle of the stalk (12-20 mm from its tip), fingertips 14 mm up",
+          "x" in g and 12 <= d <= 20 and abs(g["z"] - (table + 14)) < 1e-6,
           g if "x" not in g else "%.1f mm from the stalk tip, jaws %.0f deg" % (d, g["jaw_deg"]))
     at = np.linalg.solve(rot, np.array([g.get("x", 0), g.get("y", 0)]) - [-400, -50])[0]
     tangent = math.degrees(0.5 + math.atan(2 * 0.004 * at))

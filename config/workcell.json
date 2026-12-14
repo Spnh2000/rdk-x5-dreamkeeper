@@ -1,5 +1,5 @@
 {
-  "_doc": "Speeds raised 2026-12-14 (operator: too slow at global 5 %; global speed 30 %): travel 30, lift/bin/approach 20, grasp 10. Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down). Box widened 2026-12-14 (user approved) to cover the bins at y ~-500; bin walls 150 mm above the table (bins stand on the table). Banana: dropped, not tipped (operator 2026-12-14): centred over bin B, turned onto its diagonal, straight down 50 mm, open.",
+  "_doc": "Speeds raised 2026-12-14 (operator: too slow at global 5 %; global speed 30 %): travel 30, lift/bin/approach 20, grasp 10. Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down). Box widened 2026-12-14 (user approved) to cover the bins at y ~-500; bin walls 150 mm above the table (bins stand on the table). Banana: dropped, not tipped (operator 2026-12-14): centred over bin B, turned onto its diagonal, straight down 50 mm, open. Banana carried (lift, to bin, lower) at 10 % (operator 2026-12-14: at 20 % it twisted out when lifted).",
   "look_camera_height_mm": 333.0,
   "clearance_mm": 40.0,
   "extra_hang_mm": {
@@ -70,5 +70,12 @@
   },
   "drop_lower_mm": {
     "banana": 50.0
+  },
+  "carry_speed_pct": {
+    "banana": {
+      "lift": 10.0,
+      "travel": 10.0,
+      "bin": 10.0
+    }
   }
 }

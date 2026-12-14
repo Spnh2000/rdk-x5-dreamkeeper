@@ -44,11 +44,15 @@ in the fingers is not dropped), exit code 1.
     FR5_IP=<ip> python3 pick_run.py --loop [--move] [--classes cup,ruler]
         # the sorting loop (scripts/sort_demo.sh starts it): shows what it sees,
         # waits for "go" typed in the terminal, then from home, one object after
-        # another: lock the bridge on the next pickable object, wait for its plan
-        # from home (all checks + IK), run it. A missed grasp is tried once more,
-        # then skipped; an object whose plan does not pass is skipped; any other
-        # stop (watchdog, error, drop, refused move) ends the loop with the arm
-        # standing. Ends when nothing pickable is left (home, report).
+        # another (from home, then the taught views): lock the bridge on the next
+        # pickable object, wait for its plan (all checks + IK), run it.
+        # Recoverable failures (missed grasp, object dropped while carried, plan not
+        # passing, plan rejected after the closer look): back home, look again, try
+        # again; MAX_ATTEMPTS per object, then set aside; when nothing else is left
+        # the set-aside objects get one more round; MAX_FAILURES in a run: stop.
+        # Safety stops (controller error or collision, e-stop, safety stop, stale
+        # state, watchdog speed / path / table, gripper fault, refused move) end the
+        # loop with the arm standing. Ends when nothing pickable is left (report).
     FR5_IP=<ip> python3 pick_run.py --up 80 [--move]
         # one MoveL straight up by 80 mm, same orientation, 10 %, checked (IK)
     FR5_IP=<ip> python3 pick_run.py --home [--move]
@@ -75,11 +79,15 @@ from std_msgs.msg import String
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = 20003
-TALLEST_OBJECT_MM = 95.0
-OPEN_PCT, CLOSE_PCT = 0, 100   # Jodell gripper on this controller: 0 % open, 100 % closed    # the white mug: objects out of view are assumed this tall
-MM_S_PER_PCT = 4.8          # 100 % ~ 480 mm/s at global speed 100 % (first motion test:
-                            # 5 % -> 24 mm/s); the pendant's global speed scales it
-                            # (/fr5/state speed_scale.auto, a fraction)
+TALLEST_OBJECT_MM = 95.0    # the white mug: objects out of view are assumed this tall
+OPEN_PCT, CLOSE_PCT = 0, 100   # Jodell gripper on this controller: 0 % open, 100 % closed
+MAX_ATTEMPTS = 3        # sorting loop: tries per object before it is set aside
+MAX_FAILURES = 15       # sorting loop: recoverable failures in one run before it stops
+MM_S_PER_PCT = 10.0         # mm/s per percent of MoveL speed at global speed 100 %: the
+                            # FR5 tops out near 1000 mm/s. Measured 2026-12-14: 20 % moves
+                            # at global 5 % peaked at 10-12 mm/s, a 30 % move at global 50 %
+                            # was at 125 mm/s while still speeding up. (Earlier 4.8, from the
+                            # first motion test, whose global speed was not known.)
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
@@ -89,6 +97,15 @@ class Stop(Exception):
 
 class Missed(Stop):
     """The fingers closed on nothing; the gripper is open again and the arm back up."""
+
+
+class Dropped(Stop):
+    """The carried object left the gripper; the arm is stopped, the gripper empty."""
+
+
+class Rejected(Stop):
+    """The plan from the closer view did not pass; the arm stands at the look pose,
+    the gripper empty."""
 
 
 def proxy(ip, timeout):
@@ -181,12 +198,13 @@ class Runner(Node):
             return "arm not enabled"
         return None
 
-    def stop_motion(self, reason):
+    def stop_motion(self, reason, exc=None):
         try:
             self.stop_rpc.StopMotion()
         except Exception as e:                  # the e-stop remains the real stop
             reason += " (StopMotion failed: %s)" % e
-        raise Stop(reason)
+            exc = None                          # not a clean stop: no retry
+        raise (exc or Stop)(reason)
 
     def lock(self, plan):
         g = plan["grasp"]
@@ -329,11 +347,13 @@ class Runner(Node):
             if reason is None and seg_dist(f, start, target) > 15.0:
                 reason = "flange %.0f mm off the straight path" % seg_dist(f, start, target)
             gs = a.get("gripper") or {}
+            dropped = False
             if reason is None and s.get("carry") and self.args.move and (
                     gs.get("position_pct", 0) >= CLOSE_PCT - 3 or gs.get("fault") == 3):
                 # 2026-12-14: a banana slipped out of the fingers while it was lifted
                 reason = "the object dropped out of the gripper (fingers at %s %%, fault %s)" % (
                     gs.get("position_pct"), gs.get("fault"))
+                dropped = True
             tip_z = tip_of(f, tcp)[2]
             if reason is None and tip_z < table_z + 3.0:
                 reason = "fingertips %.0f mm above the table" % (tip_z - table_z)
@@ -346,7 +366,7 @@ class Runner(Node):
             if reason is None and now - t0 > timeout:
                 reason = "move took longer than %.0f s" % timeout
             if reason:
-                self.stop_motion(reason)
+                self.stop_motion(reason, Dropped if dropped else None)
             if not th.is_alive():
                 if "exc" in result:
                     self.stop_motion("MoveL call failed: %s" % result["exc"])
@@ -424,7 +444,7 @@ class Runner(Node):
                     and math.hypot(p["grasp"]["x"] - old["grasp"]["x"],
                                    p["grasp"]["y"] - old["grasp"]["y"]) < 40.0):
                 if not p.get("ok"):
-                    raise Stop("new plan from this view did not pass: %s" % [
+                    raise Rejected("new plan from this view did not pass: %s" % [
                         (s["step"], s.get("problems"), (s.get("ik") or {}).get("problems"))
                         for s in p["steps"] if s.get("problems") or
                         (s.get("ik") or {}).get("problems")])
@@ -580,9 +600,10 @@ class Runner(Node):
             self.movel(s_, tool, user)
         self.say("done")
 
-    def recover_steps(self, up_mm):
-        """Checked steps from here to home: straight up up_mm (if > 0), back to
-        pointing down about the fingertips (if tipped), home."""
+    def recover_steps(self, up_mm, target=None, name="home"):
+        """Checked steps from here to home (or target, a flange pose): straight up
+        up_mm (if > 0), back to pointing down about the fingertips (if tipped),
+        then the move there."""
         sys.path.insert(0, HERE)
         import numpy as np
         import pick_plan as pp
@@ -620,11 +641,38 @@ class Runner(Node):
                               "flange": [float(v) for v in F] + [float(v) for v in pp.rpy(Ri)],
                               "tip": P.tolist(), "tip_z": float(P[2]), "speed_pct": 10.0,
                               "carry": False, "why": "back to pointing down, fingertips held"})
-        home = [float(v) for v in cell["home"]["flange"]]
-        steps.append({"step": "home", "do": "MoveL", "flange": home,
+        home = [float(v) for v in (target or cell["home"]["flange"])]
+        # a big wrist turn while travelling can run a joint into its limit (2026-12-14:
+        # from a banana grasp at rz -125 to home at +45, no IK at sample 8/34): turn the
+        # wrist first, in place, in steps of at most 30 deg, then travel
+        if steps:
+            last = steps[-1]["flange"]
+        else:
+            last = f0
+        base_steps = list(steps)
+        turns = [[]]                            # no turn, or one each way round
+        if abs(abs(last[3]) - 180.0) < 5.0 and abs(last[4]) < 5.0:   # pointing down
+            d = (home[5] - last[5] + 180.0) % 360.0 - 180.0
+            if abs(d) > 45.0:
+                # the short way can run the wrist joint into its limit (2026-12-14: J6
+                # at -137 deg, turning rz +170 would take it past -175; the long way,
+                # -190, took it to +53): both ways, the one the IK accepts
+                turns = []
+                for dd in (d, d - math.copysign(360.0, d)):
+                    n = math.ceil(abs(dd) / 30.0)
+                    turns.append([{"step": "turn %d/%d" % (i, n), "do": "MoveL",
+                                   "flange": list(last[:3]) + [180.0, 0.0, (
+                                       last[5] + dd * i / n + 180.0) % 360.0 - 180.0],
+                                   "tip": [last[0], last[1], last[2] - self.tcp],
+                                   "tip_z": last[2] - self.tcp, "speed_pct": 10.0,
+                                   "carry": False,
+                                   "why": "wrist turned in place toward the %s pose (%+.0f deg)"
+                                   % (name, dd)} for i in range(1, n + 1)])
+        steps = base_steps + turns[0]
+        steps.append({"step": name, "do": "MoveL", "flange": home,
                       "tip": [home[0], home[1], home[2] - self.tcp],
                       "tip_z": home[2] - self.tcp, "speed_pct": cell["speed_pct"]["travel"],
-                      "carry": False, "why": "taught home pose"})
+                      "carry": False, "why": "taught %s pose" % name})
         tops = [o["base_mm"]["z_top"] for o in st.get("objects", []) if o.get("base_mm")]
         top = max(tops + [self.table_z + (cell.get("bin_wall_top_mm") or 0.0),
                           self.table_z + TALLEST_OBJECT_MM])
@@ -633,8 +681,13 @@ class Runner(Node):
         ctl = bridge.ReadOnlyController(self.ip)
         limits = bridge.read_limits(ctl, a["joints_deg"])
         ok_ik = bridge.ik_check(ctl, limits, bridge.IK_DEFAULTS, steps, f0, a["joints_deg"])
-        self.say("\nrecover: tool axis %.0f deg from pointing down; fingertips %.0f -> %.0f mm "
-                 "above the table" % (ang, (np.array(f0[:3]) + R0 @ [0, 0, self.tcp])[2]
+        if not ok_ik and len(turns) > 1:        # the wrist turned the other way round
+            steps = base_steps + turns[1] + steps[len(base_steps) + len(turns[0]):]
+            ok_checks = pp.check(steps, {"top_all_z": top, "top_others_z": top,
+                                         "hang_mm": 0.0}, cell, self.table_z)
+            ok_ik = bridge.ik_check(ctl, limits, bridge.IK_DEFAULTS, steps, f0, a["joints_deg"])
+        self.say("\nto %s: tool axis %.0f deg from pointing down; fingertips %.0f -> %.0f mm "
+                 "above the table" % (name, ang, (np.array(f0[:3]) + R0 @ [0, 0, self.tcp])[2]
                                       - self.table_z, P[2] - self.table_z))
         for s_ in steps:
             ik = s_.get("ik") or {}
@@ -742,6 +795,110 @@ class Runner(Node):
                 self.gripper(s_)
         self.say("done")
 
+    def run_place_held(self):
+        """The arm stopped while carrying an object (gripper holding, flange
+        pointing down): put it into its class's bin as a pick would (flat, or
+        turned onto the bin's diagonal), then home. Not for tipped objects."""
+        cls = self.args.place_held
+        bins = {"cup": "A", "banana": "B", "rpi_case": "C", "rdkx5_case": "C", "ruler": "D"}
+        length = {"cup": 94.0, "rpi_case": 97.0, "rdkx5_case": 126.0}
+        height = {"cup": 70.0, "rpi_case": 63.0, "rdkx5_case": 70.0}
+        if cls not in length:
+            raise Stop("--place-held: only cup, rpi_case, rdkx5_case (no tipped release)")
+        ok, tool, user = self.readiness(need_plan=False, check_gripper=True)
+        sys.path.insert(0, HERE)
+        import numpy as np
+        import pick_plan as pp
+        import grasp_plan as gp
+        from camera_model import CameraModel
+        spec = importlib.util.spec_from_file_location(
+            "fr5_bridge_node", os.path.join(os.path.dirname(HERE), "ros", "fr5_bridge_node.py"))
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        cell = pp.load_cell(self.args.workcell)
+        X = CameraModel(os.path.join(os.path.dirname(HERE), "config")).X
+        t0 = time.monotonic()
+        while self.status is None and time.monotonic() - t0 < 5.0:
+            self.spin(0.1)
+        st = self.status
+        if not st or (st.get("cell") or {}).get("table_z_mm") is None:
+            raise Stop("no sorter status")
+        self.table_z, self.tcp = st["cell"]["table_z_mm"], st["cell"]["tcp_length_mm"]
+        a = self.state()
+        gs = a.get("gripper") or {}
+        if not (gs.get("motion_done") == 2 or gs.get("position_pct", 100) < 97):
+            raise Stop("the gripper is not holding anything: %s" % gs)
+        f0 = [float(v) for v in a["flange_pose"]]
+        if math.degrees(math.acos(max(-1.0, min(1.0, -pp.Rrpy(*f0[3:])[2, 2])))) > 5.0:
+            raise Stop("the flange does not point down")
+        rz = f0[5]
+        jaw = rz - gp.PARAMS["jaw_flange_deg"]
+        g = {"rz_deg": rz, "jaw_deg": jaw % 180.0, "rule": "handle" if cls == "cup" else "across",
+             "obj": {"length_mm": length[cls], "axis_deg": (jaw + 90.0) % 180.0,
+                     "reach_mm": length[cls] / 2, "body_dir_deg": 0.0, "body_off_mm": 0.0}}
+        b = cell["bins"][bins[cls]]["flange"]
+        pl = pp.placement(g, cell, X, b[:2])
+        if pl["mode"] not in ("flat", "diagonal"):
+            raise Stop("placement %s: %s" % (pl["mode"], pl["why"]))
+        depth = gp.PARAMS["depth_mm"].get("cup_handle" if cls == "cup" else cls, 20.0)
+        hang = height[cls] - depth + cell["extra_hang_mm"].get(cls, 0.0)
+        tip_now = tip_of(f0, self.tcp)[2]
+        wall_z = self.table_z + (cell.get("bin_wall_top_mm") or 0.0)
+        tip_bin = max(tip_now, b[2] - self.tcp, wall_z + cell["clearance_mm"] + hang)
+        sp = cell["speed_pct"]
+
+        def mv(name, x, y, tz, r, speed, carry, why):
+            return {"step": name, "do": "MoveL", "carry": carry, "speed_pct": speed,
+                    "flange": [x, y, tz + self.tcp, 180.0, 0.0, r], "tip": [x, y, tz],
+                    "tip_z": tz, "why": why}
+        steps = []
+        if tip_bin > tip_now + 0.5:
+            steps.append(mv("lift", f0[0], f0[1], tip_bin, rz, sp["lift"], True, "straight up"))
+        steps.append(mv("to bin", b[0], b[1], tip_bin, pl["rz"], sp["travel"], True,
+                        "over bin %s; %s" % (bins[cls], pl["why"])))
+        if b[2] - self.tcp < tip_bin - 0.5:
+            steps.append(mv("lower", b[0], b[1], b[2] - self.tcp, pl["rz"], sp["bin"], True,
+                            "to the taught release height"))
+        gr = cell["gripper"]
+        steps.append({"step": "release", "do": "gripper", "why": "open",
+                      "gripper": {"index": gr["index"], "pos_pct": gr["open_pct"],
+                                  "speed_pct": gr["speed_pct"], "force_pct": 50,
+                                  "max_time_ms": gr["max_time_ms"], "expect": "open"}})
+        if b[2] - self.tcp < tip_bin - 0.5:
+            steps.append(mv("up", b[0], b[1], tip_bin, pl["rz"], sp["bin"], False, "straight up"))
+        home = [float(v) for v in cell["home"]["flange"]]
+        steps.append({"step": "home", "do": "MoveL", "flange": home, "carry": False,
+                      "tip": [home[0], home[1], home[2] - self.tcp], "tip_z": home[2] - self.tcp,
+                      "speed_pct": sp["travel"], "why": "taught home pose"})
+        top = max([o["base_mm"]["z_top"] for o in st.get("objects", []) if o.get("base_mm")]
+                  + [wall_z, self.table_z + TALLEST_OBJECT_MM])
+        ok_checks = pp.check(steps, {"top_all_z": top, "top_others_z": top, "hang_mm": hang},
+                             cell, self.table_z)
+        ctl = bridge.ReadOnlyController(self.ip)
+        limits = bridge.read_limits(ctl, a["joints_deg"])
+        ok_ik = bridge.ik_check(ctl, limits, bridge.IK_DEFAULTS, steps, f0, a["joints_deg"])
+        self.say("\nplace-held %s -> bin %s (%s):" % (cls, bins[cls], pl["why"]))
+        for s_ in steps:
+            ik = s_.get("ik") or {}
+            self.say("  %-8s %s%s" % (s_["step"], [round(v, 1) for v in s_["flange"]]
+                                      if s_["do"] == "MoveL" else s_["why"],
+                                      (" | IK " + ("ok" if not ik.get("problems") else
+                                                   str(ik["problems"]))) if ik else "")
+                     + "".join(" | " + q for q in s_.get("problems", [])))
+        if not (ok_checks and ok_ik):
+            raise Stop("place-held did not pass its checks")
+        if self.args.move:
+            if not ok:
+                raise Stop("not ready")
+            self.countdown()
+        for s_ in steps:
+            self.say("%-8s %s" % (s_["step"], s_["why"]))
+            if s_["do"] == "MoveL":
+                self.movel(s_, tool, user)
+            else:
+                self.gripper(s_)
+        self.say("done")
+
     # --- the sorting loop ------------------------------------------------------
     def fresh_status(self, rest, wait_s):
         """The sorter's status at this arm rest, after its objects settled
@@ -788,19 +945,18 @@ class Runner(Node):
                 return p
         return None
 
-    def at_home(self, cell):
-        f, h = self.state()["flange_pose"], cell["home"]["flange"]
+    def at_home(self, cell, pose=None):
+        f, h = self.state()["flange_pose"], pose or cell["home"]["flange"]
         return math.dist(f[:3], h[:3]) < 5.0 and all(ang(f[i], h[i]) < 2.0 for i in range(3, 6))
 
-    def go_home(self, tool, user, cell):
-        """Checked: straight up if the fingertips are low, upright if tipped, home."""
+    def go_home(self, tool, user, cell, pose=None, name="home"):
+        """Checked: straight up if the fingertips are low, upright if tipped, then to
+        home (or another taught view)."""
         a = self.state()
-        sys.path.insert(0, HERE)
-        import pick_plan as pp
         f = a["flange_pose"]
         tip_z = tip_of(f, self.tcp)[2]
         need = self.table_z + (cell.get("bin_wall_top_mm") or 0.0) + cell["clearance_mm"] + 5.0
-        steps = self.recover_steps(max(0.0, need - tip_z))
+        steps = self.recover_steps(max(0.0, need - tip_z), pose, name)
         for s_ in steps:
             self.say("%-12s %s" % (s_["step"], s_["why"]))
             self.movel(s_, tool, user)
@@ -855,50 +1011,71 @@ class Runner(Node):
             raise Stop("not ready")
         self.confirm_start()
         self.countdown()
-        sorted_, skipped, attempts = [], [], {}
+        sorted_, skipped, attempts, failures = [], [], {}, []
+        second_chance = False
+        views = [("home", cell["home"]["flange"])] + [
+            ("view %s" % k, v["flange"]) for k, v in sorted((cell.get("views") or {}).items())
+            if v and v.get("flange")]
         t_start = time.monotonic()
         while True:
-            if not self.at_home(cell):
-                self.say("\n-- back to home")
-                self.go_home(tool, user, cell)
-            rest = self.state().get("still_since_ns")
-            st = self.fresh_status(rest, 20.0)
-            if st is None:
-                raise Stop("no settled view from home within 20 s")
-            cands = self.eligible(st, skipped)
-            if not cands:                      # look once more after a moment
-                self.spin(3.0)
-                st = self.status or st
+            cands = []
+            for vname, vpose in views:         # home first, then the other views
+                if not self.at_home(cell, vpose):
+                    self.say("\n-- to %s" % vname)
+                    self.go_home(tool, user, cell, vpose, vname)
+                rest = self.state().get("still_since_ns")
+                st = self.fresh_status(rest, 20.0)
+                if st is None:
+                    raise Stop("no settled view from %s within 20 s" % vname)
                 cands = self.eligible(st, skipped)
+                if not cands:                  # look once more after a moment
+                    self.spin(3.0)
+                    st = self.status or st
+                    cands = self.eligible(st, skipped)
+                if cands:
+                    break
+                self.say("   nothing pickable from %s" % vname)
+            if not cands and skipped and not second_chance:
+                # things may have moved (a dropped banana, a nudged mug): the set-aside
+                # objects get one more round
+                self.say("\n-- second chance for %d set-aside object(s)" % len(skipped))
+                second_chance, skipped = True, []
+                attempts = {k: MAX_ATTEMPTS - 1 for k in attempts}
+                continue
             if not cands:
                 break
             o = cands[0]
             g = o["grasp"]
             key = (o["class"], g["x"], g["y"])
+            akey = (o["class"], round(g["x"] / 40), round(g["y"] / 40))
             self.say("\n== %d. %s #%d -> bin %s (grasp at x %.0f y %.0f, %s)" % (
                 len(sorted_) + 1, o["class"], o["id"], o["bin"], g["x"], g["y"], g.get("rule")))
+            why = None
             plan = self.plan_for(o, rest)
             if plan is None or not plan.get("ok"):
                 why = "no plan from the bridge" if plan is None else "its plan did not pass: %s" % [
                     (s_["step"], s_.get("problems") or (s_.get("ik") or {}).get("problems"))
                     for s_ in plan["steps"] if s_.get("problems") or
                     (s_.get("ik") or {}).get("problems")][:2]
-                self.say("   skipped: " + why)
-                skipped.append(key + (why,))
-                self.unlock()
+            else:
+                try:
+                    self.execute(plan, tool, user)
+                    sorted_.append("%s -> %s" % (o["class"], o["bin"]))
+                    self.say("   sorted (%d so far, %.0f s)" % (len(sorted_),
+                                                                time.monotonic() - t_start))
+                except (Rejected, Missed, Dropped) as e:   # recoverable: retry from home
+                    why = str(e)
+            self.unlock()
+            if why is None:
                 continue
-            try:
-                self.execute(plan, tool, user)
-                sorted_.append("%s -> %s" % (o["class"], o["bin"]))
-                self.say("   sorted (%d so far, %.0f s)" % (len(sorted_), time.monotonic() - t_start))
-            except Missed as e:
-                n = attempts[(o["class"], round(g["x"] / 40), round(g["y"] / 40))] = \
-                    attempts.get((o["class"], round(g["x"] / 40), round(g["y"] / 40)), 0) + 1
-                self.say("   %s (attempt %d)" % (e, n))
-                if n >= 2:
-                    skipped.append(key + ("missed twice",))
-            finally:
-                self.unlock()
+            n = attempts[akey] = attempts.get(akey, 0) + 1
+            failures.append("%s: %s" % (o["class"], why[:100]))
+            self.say("   failed (attempt %d of %d): %s" % (n, MAX_ATTEMPTS, why))
+            if len(failures) >= MAX_FAILURES:
+                raise Stop("%d failures in this run: stopping (last: %s)" % (len(failures), why))
+            if n >= MAX_ATTEMPTS:
+                skipped.append(key + (why[:120],))
+                self.say("   set aside after %d attempts" % n)
         if not self.at_home(cell):
             self.go_home(tool, user, cell)
         self.say("\n== done in %.0f s: %d sorted%s" % (
@@ -906,9 +1083,12 @@ class Runner(Node):
             "".join("\n   " + x for x in sorted_)))
         if skipped:
             self.say("skipped:" + "".join("\n   %s at x %.0f y %.0f: %s" % k for k in skipped))
-        self.say("left in view:\n" + self.scene(self.status or st))
+        st_end = self.fresh_status(self.state().get("still_since_ns"), 15.0) or self.status or st
+        self.say("left in view:\n" + self.scene(st_end))
 
     def run(self):
+        if self.args.place_held:
+            return self.run_place_held()
         if self.args.loop:
             return self.run_loop()
         if self.args.tilt_release is not None:
@@ -989,6 +1169,8 @@ class Runner(Node):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--move", action="store_true", help="MOVE THE ARM (else show only)")
+    ap.add_argument("--place-held", help="the arm stopped carrying an object of this class "
+                    "(cup, rpi_case, rdkx5_case): put it into its bin, then home")
     ap.add_argument("--loop", action="store_true",
                     help="sort every pickable object of --classes, one after another")
     ap.add_argument("--classes", default="cup,rpi_case,rdkx5_case,ruler,banana",

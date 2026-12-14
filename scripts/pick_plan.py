@@ -53,6 +53,11 @@ CELL = {
     # than the diagonal (or a banana), it is tipped in hanging (see placement)
     "bin_inner_mm": 120.0, "bin_yaw_deg": 0.0, "bin_margin_mm": 15.0,
     "tilt_deg": 90.0, "tilt_step_deg": 10.0, "gripper_half_mm": 25.0, "bin_clear_mm": 15.0,
+    # "drop": centred over the bin and turned onto its diagonal, straight down
+    # drop_lower_mm from the approach height, open (operator's choice for the banana,
+    # 2026-12-14: not tipped like the ruler)
+    "placement_mode": {"banana": "drop"}, "drop_lower_mm": {"banana": 50.0},
+    "carry_speed_pct": {"banana": {"lift": 10.0, "travel": 10.0, "bin": 10.0}},
     "speed_pct": {"travel": 20.0, "approach": 10.0, "grasp": 5.0, "lift": 10.0, "bin": 10.0},
     "max_speed_pct": 30.0,
     "workspace": {"x_mm": [-750.0, -100.0], "y_mm": [-450.0, 450.0],
@@ -121,7 +126,7 @@ def rpy(R):
             math.degrees(math.atan2(R[1, 0], R[0, 0])))
 
 
-def placement(grasp, cell, X, bin_xy, dir_offset=0.0):
+def placement(grasp, cell, X, bin_xy, dir_offset=0.0, cls=None):
     """How the object goes into a square bin. "flat": as it is held; "diagonal":
     the wrist turns its long axis onto the bin's diagonal; "tilt": tipped 90 deg
     about the jaw axis so it hangs into the bin, the hanging end toward the
@@ -136,6 +141,14 @@ def placement(grasp, cell, X, bin_xy, dir_offset=0.0):
     L = float(obj.get("length_mm", 0.0))
     side, margin = cell.get("bin_inner_mm"), cell["bin_margin_mm"]
     rz = float(grasp["rz_deg"])
+    if (cell.get("placement_mode") or {}).get(cls) == "drop":
+        a = obj.get("axis_deg", 0.0)
+        d = min((((cell["bin_yaw_deg"] + k - a) + 90.0) % 180.0 - 90.0 for k in (45.0, 135.0)),
+                key=abs) if side else 0.0
+        return {"mode": "drop", "rz": wrap(rz + d),
+                "lower_mm": float((cell.get("drop_lower_mm") or {}).get(cls, 50.0)),
+                "why": "%.0f mm long: centred over the bin, turned onto its diagonal, let go "
+                       "after going straight down" % L}
     if not side or L <= side - margin:
         return {"mode": "flat", "rz": rz, "why": "%.0f mm long, fits the %.0f mm bin" % (L, side or 0)}
     diag = side * math.sqrt(2.0)
@@ -210,6 +223,10 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
     top_others = max((z for i, z in tops.items() if i != target["id"]), default=table_z)
     clear = cell["clearance_mm"]
     sp = cell["speed_pct"]
+    # carried moves (lift, to bin, lower, tilt) slower for some classes (operator
+    # 2026-12-14: at 20 % the banana twisted out of the fingers when lifted)
+    spc = dict(sp, **{k: min(v, sp.get(k, v)) for k, v in
+                      ((cell.get("carry_speed_pct") or {}).get(target["class"]) or {}).items()})
     rz = float(grasp["rz_deg"])
     hang = grasp["z"] - table_z + cell["extra_hang_mm"].get(target["class"], 0.0)
     tip_travel = max(grasp["approach_z"], top_all + clear)
@@ -291,9 +308,9 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
         # first, so the sideways move is level
         wall_z = table_z + (wall if wall is not None else 0.0)
         tip_bin = max(tip_carry, bf[2] - tcp, wall_z + clear + hang)
-        pl = placement(grasp, cell, X, bf[:2], tilt_dir_offset)
+        pl = placement(grasp, cell, X, bf[:2], tilt_dir_offset, target["class"])
         info["placement"] = pl
-        if pl["mode"] in ("flat", "diagonal") and bin_turn:
+        if pl["mode"] in ("flat", "diagonal", "drop") and bin_turn:
             pl = dict(pl, rz=wrap(pl["rz"] + bin_turn),
                       why=pl["why"] + "; turned %.0f deg at the bin" % bin_turn)
             info["placement"] = pl
@@ -306,7 +323,7 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
             tip_bin = max(tip_bin, wall_z + clear + pl["reach_mm"])
             info["tip_release_z"] = tip_bin
         info["tip_bin_z"] = tip_bin
-        move("lift", grasp["x"], grasp["y"], tip_bin, rz, sp["lift"],
+        move("lift", grasp["x"], grasp["y"], tip_bin, rz, spc["lift"],
              "carried object (%.0f mm below the fingertips) clears the other objects and "
              "the bin walls by %.0f mm" % (hang, clear))
         # flat / diagonal: the OBJECT's centre over the bin's, not the fingertips (a
@@ -320,7 +337,7 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
             bx -= o_.get("body_off_mm", 0.0) * math.cos(a_)
             by -= o_.get("body_off_mm", 0.0) * math.sin(a_)
         info["drop_xy"] = [bx, by]
-        move("to bin", bx, by, tip_bin, rzb, sp["travel"], "over bin %s%s" % (
+        move("to bin", bx, by, tip_bin, rzb, spc["travel"], "over bin %s%s" % (
             target["bin"], "" if pl["mode"] == "flat" else "; %s" % pl["why"]))
         if pl["mode"] == "tilt":
             R0 = R_down(rzb)
@@ -334,7 +351,7 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
             P = np.array([bf[0], bf[1], tip_bin])
             Rs = [rot(j, phi * k / n) @ R0 for k in range(n + 1)]
             for k in range(1, n + 1):
-                move_R("tilt %d/%d" % (k, n), P, Rs[k], sp["bin"],
+                move_R("tilt %d/%d" % (k, n), P, Rs[k], spc["bin"],
                        "tipping %.0f deg about the jaw axis, fingertips held" % (phi * k / n))
             Rn = Rs[-1]
             f_n = P - Rn @ [0.0, 0.0, tcp]
@@ -348,17 +365,23 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X, tilt_dir_offs
             for k in range(n - 1, -1, -1):
                 move_R("untilt %d/%d" % (n - k, n), P, Rs[k], sp["bin"],
                        "tipping back, %.0f deg" % (phi * k / n))
+        elif pl["mode"] == "drop":
+            move("lower", bx, by, tip_bin - pl["lower_mm"], rzb, spc["bin"],
+                 "straight down %.0f mm" % pl["lower_mm"])
+            grip("release", gr["open_pct"], "open %.0f mm" % grasp["open_mm"], "open, no fault")
+            carrying = False
+            move("up", bx, by, tip_bin, rzb, sp["bin"], "straight up")
         else:
             lower = bf[2] - tcp < tip_bin - 1e-6
             if lower:
-                move("lower", bx, by, bf[2] - tcp, rzb, sp["bin"],
+                move("lower", bx, by, bf[2] - tcp, rzb, spc["bin"],
                      "to the taught release height, the object centred over the bin")
             grip("release", gr["open_pct"], "open %.0f mm" % grasp["open_mm"], "open, no fault")
             carrying = False
             if lower:
                 move("up", bx, by, tip_bin, rzb, sp["bin"], "straight up")
     else:
-        move("lift", grasp["x"], grasp["y"], tip_carry, rz, sp["lift"],
+        move("lift", grasp["x"], grasp["y"], tip_carry, rz, spc["lift"],
              "carried object %.0f mm below the fingertips clears the others by %.0f mm"
              % (hang, clear))
         other("to bin", "missing", "bin %s not taught (scripts/teach_pose.py bin_%s)"
@@ -598,14 +621,27 @@ def _self_test():
            "jaw_deg": jaw, "open_mm": 40.0, "rule": "stem",
            "obj": {"length_mm": 150.0, "axis_deg": 60.0, "reach_mm": 150.0,
                    "body_dir_deg": away, "body_off_mm": 70.0}}
-    st, inf = sequence(ban, gb2, [ban], cellb, table, tcp, low_start, Xc)
+    cellt = dict(cellb, placement_mode={})             # tipping still works when asked for
+    st, inf = sequence(ban, gb2, [ban], cellt, table, tcp, low_start, Xc)
     check_("banana, camera away from its body: tipped body-down",
            inf["placement"]["mode"] == "tilt" and check(st, inf, cellb, table)
            and inf["tilt"]["camera_above_flange_mm"] > 50, inf["placement"]["why"])
     gb3 = dict(gb2, obj=dict(gb2["obj"], body_dir_deg=away + 180.0))
-    st, inf = sequence(ban, gb3, [ban], cellb, table, tcp, low_start, Xc)
+    st, inf = sequence(ban, gb3, [ban], cellt, table, tcp, low_start, Xc)
     check_("banana, camera on its body's side: onto the diagonal instead",
            inf["placement"]["mode"] == "diagonal", inf["placement"]["why"])
+    # the banana by default (operator): dropped, centred, after 50 mm straight down
+    st, inf = sequence(ban, gb3, [ban], cellb, table, tcp, low_start, Xc)
+    names = [x["step"] for x in st]
+    tb = next(x for x in st if x["step"] == "to bin")
+    lo = next(x for x in st if x["step"] == "lower")
+    cen = np.array(tb["tip"][:2]) + 70.0 * unit2(gb3["obj"]["body_dir_deg"] + tb["flange"][5]
+                                                   - gb3["rz_deg"])
+    check_("banana: centred over bin, straight down 50 mm, open, up; no tipping",
+           inf["placement"]["mode"] == "drop" and abs(tb["tip_z"] - lo["tip_z"] - 50) < 1e-6
+           and names.index("release") == names.index("lower") + 1
+           and not any(n.startswith("tilt") for n in names) and np.allclose(cen, bD[:2])
+           and check(st, inf, cellb, table), inf["placement"]["why"])
     # a mug held by its handle: its centre 49 mm from the grasp point, so the
     # fingertips go 49 mm off the bin's centre, the mug centred over it
     mugA = {"id": 10, "class": "cup", "bin": "A", "base_mm": {"z_top": table + 70}}
@@ -650,6 +686,11 @@ def _self_test():
     check_("object turned 180 deg at the bin: still centred over it",
            np.allclose(cen2, bD[:2]) and abs(abs(wrap(tb2["flange"][5] - tb["flange"][5])) - 180) < 1e-6,
            "mug centre %s" % np.round(cen2, 1))
+    st, inf = sequence(ban, gb3, [ban], cellb, table, tcp, low_start, Xc)
+    sp_ = {x["step"]: x["speed_pct"] for x in st if x["do"] == "MoveL"}
+    check_("banana carried at 10 %: lift, to bin, lower; the rest unchanged",
+           sp_["lift"] == 10 and sp_["to bin"] == 10 and sp_["lower"] == 10
+           and sp_["above"] == cellb["speed_pct"]["travel"], sp_)
     print("self-test", "passed" if ok else "FAILED")
     return ok
 

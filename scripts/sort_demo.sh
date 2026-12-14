@@ -60,11 +60,12 @@ else
     echo "started (log ~/sorter.log)"
 fi
 source /opt/tros/humble/setup.bash >/dev/null 2>&1
-for i in \$(seq 1 30); do
-    timeout 3 ros2 topic echo --once /sorter/status >/dev/null 2>&1 && { echo "sorter running"; exit 0; }
-    sleep 1
+# the ros2 command alone needs a few seconds to start on the board: 15 s per try
+for i in \$(seq 1 6); do
+    echo "  waiting for the sorter's status (try \$i of 6)"
+    timeout 15 ros2 topic echo --once /sorter/status >/dev/null 2>&1 && { echo "sorter running"; exit 0; }
 done
-echo "no sorter status after 60 s: see ~/sorter.log on the board" >&2
+echo "no sorter status after 90 s: see ~/sorter.log on the board" >&2
 exit 1
 EOF
 
