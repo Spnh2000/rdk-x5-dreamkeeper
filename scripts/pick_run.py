@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Run ONE pick-and-place from the arm bridge's checked plan.
+WITH --move THIS MOVES THE ARM. Without --move it only shows what it would
+send. Operator at the emergency stop, nobody near the arm.
+
+It never changes the mode, enables the arm, resets errors or changes a
+setting. It needs the arm in automatic mode, enabled, without error, at rest,
+and a plan from ros/fr5_bridge_node.py that passed every check (work cell,
+heights, speeds, IK with the controller) and was made at this rest.
+
+Steps (scripts/pick_plan.py): rise, look, replan, open, above, down, close,
+lift, to bin, lower, release, up, home. At "replan" it waits for the bridge's
+new plan from the closer view, for the same object (the bridge is locked on it,
+/fr5_bridge/lock), and goes on with that plan's steps after "replan".
+
+Every MoveL: one blocking XML-RPC MoveL with the plan's target joints, tool
+and work object = the active ones (checked: zero offsets, so flange pose =
+base frame). While it runs, a watchdog reads /fr5/state and calls StopMotion
+(own connection) when: an error or e-stop or safety stop is reported, the
+state is stale for 0.5 s, the tool is faster than 1.5x the expected speed +
+10 mm/s, the flange is more than 15 mm off the straight line to the target,
+or the fingertips come within 3 mm of the table. After it: the flange must
+be within 2 mm of the target, at rest.
+
+Gripper: MoveGripper (number 3, 0 % OPEN, 100 % CLOSED, as on a Robotiq
+gripper), only without a gripper fault; then waits for the done flag to show
+motion and a final value. After "open" the fingers must read open, and
+"down" is refused unless they still do. After "close": holding if they
+stopped short of closed (or the done flag says so); fully closed = missed ->
+open, straight back up, stop.
+
+Any stop: StopMotion, the lock cleared, the gripper left as it is (an object
+in the fingers is not dropped), exit code 1.
+
+    source /opt/tros/humble/setup.bash
+    FR5_IP=<ip> python3 pick_run.py                      # show only
+    FR5_IP=<ip> python3 pick_run.py --cls ruler          # show only, for the ruler
+    FR5_IP=<ip> python3 pick_run.py --move --until look  # moves: up to and incl. "look"
+    FR5_IP=<ip> python3 pick_run.py --move --pause-after look,lift
+        # moves; after those steps waits until the file --go-file exists (then deletes it)
+    FR5_IP=<ip> python3 pick_run.py --up 80 [--move]
+        # one MoveL straight up by 80 mm, same orientation, 10 %, checked (IK)
+    FR5_IP=<ip> python3 pick_run.py --home [--move]
+        # one MoveL to the taught home pose (config/workcell.json), checked the same
+        # way: work cell, sideways height over the bin walls and the tallest object
+        # (seen or not), IK with the controller
+"""
+import argparse
+import json
+import math
+import os
+import signal
+import sys
+import threading
+import time
+import xmlrpc.client
+
+import importlib.util
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import String
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = 20003
+TALLEST_OBJECT_MM = 95.0
+OPEN_PCT, CLOSE_PCT = 0, 100   # Jodell gripper on this controller: 0 % open, 100 % closed    # the white mug: objects out of view are assumed this tall
+MM_S_PER_PCT = 4.8          # 100 % ~ 480 mm/s at global speed 100 % (first motion test:
+                            # 5 % -> 24 mm/s); the pendant's global speed scales it
+                            # (/fr5/state speed_scale.auto, a fraction)
+LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+
+class Stop(Exception):
+    pass
+
+
+def proxy(ip, timeout):
+    class T(xmlrpc.client.Transport):
+        def make_connection(self, host):
+            c = super().make_connection(host)
+            c.timeout = timeout
+            return c
+    return xmlrpc.client.ServerProxy("http://%s:%d" % (ip, PORT), transport=T())
+
+
+def ang(a, b):
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def seg_dist(p, a, b):
+    a, b, p = [v[:3] for v in (a, b, p)]
+    ab = [b[i] - a[i] for i in range(3)]
+    L2 = sum(v * v for v in ab)
+    t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, sum((p[i] - a[i]) * ab[i] for i in range(3)) / L2))
+    return math.dist(p, [a[i] + t * ab[i] for i in range(3)])
+
+
+class Runner(Node):
+    def __init__(self, args):
+        super().__init__("pick_run")
+        self.args = args
+        self.arm, self.arm_t, self.plan, self.plan_t = None, None, None, None
+        self.status, self.table_z, self.tcp = None, None, None
+        self.create_subscription(String, "/fr5/state", self.on_arm, 10)
+        self.create_subscription(String, "/sorter/status", self.on_status, 10)
+        self.create_subscription(String, "/fr5_bridge/plan", self.on_plan, LATCHED)
+        self.pub_lock = self.create_publisher(String, "/fr5_bridge/lock", LATCHED)
+        ip = os.environ.get("FR5_IP")
+        if not ip:
+            raise SystemExit("set FR5_IP")
+        self.ip = ip
+        self.rpc = proxy(ip, 5.0)          # queries, gripper
+        self.stop_rpc = proxy(ip, 2.0)     # StopMotion while a MoveL blocks
+        self.locked = False
+
+    def on_arm(self, msg):
+        self.arm, self.arm_t = json.loads(msg.data), time.monotonic()
+
+    def on_plan(self, msg):
+        self.plan, self.plan_t = json.loads(msg.data), time.monotonic()
+
+    def on_status(self, msg):
+        self.status = json.loads(msg.data)
+
+    # --- helpers ------------------------------------------------------------
+    def say(self, text):
+        print(text, flush=True)
+
+    def spin(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            rclpy.spin_once(self, timeout_sec=min(0.02, max(0.0, end - time.monotonic())))
+
+    def state(self):
+        rclpy.spin_once(self, timeout_sec=0.0)
+        if self.arm_t is not None and time.monotonic() - self.arm_t > 0.3:
+            self.spin(0.3)                  # after a pause without spinning: catch up
+        a = self.arm
+        if a is None or time.monotonic() - self.arm_t > 0.5 or not a.get("fresh"):
+            raise Stop("arm state stale")
+        return a
+
+    def safe(self, a):
+        """Reason to stop now, or None."""
+        if a["error"] != [0, 0]:
+            return "controller error %s" % a["error"]
+        if a.get("emergency_stop"):
+            return "emergency stop"
+        if any(a.get("safety_stop", [0, 0])):
+            return "safety stop %s" % a.get("safety_stop")
+        if a.get("robot_mode") != 0:
+            return "not in automatic mode (robot_mode %s)" % a.get("robot_mode")
+        if not a.get("enabled"):
+            return "arm not enabled"
+        return None
+
+    def stop_motion(self, reason):
+        try:
+            self.stop_rpc.StopMotion()
+        except Exception as e:                  # the e-stop remains the real stop
+            reason += " (StopMotion failed: %s)" % e
+        raise Stop(reason)
+
+    def lock(self, plan):
+        g = plan["grasp"]
+        self.pub_lock.publish(String(data=json.dumps(
+            {"class": plan["object"]["class"], "x": g["x"], "y": g["y"]})))
+        self.locked = True
+
+    def unlock(self):
+        if self.locked:
+            self.pub_lock.publish(String(data=""))
+            self.spin(0.3)
+            self.locked = False
+
+    # --- readiness ------------------------------------------------------------
+    def readiness(self, need_plan=True):
+        t0 = time.monotonic()                       # ROS discovery can take a few s
+        while (self.arm is None or (need_plan and self.plan is None)) \
+                and time.monotonic() - t0 < 5.0:
+            self.spin(0.1)
+        self.spin(0.5)
+        if need_plan and self.args.cls:                           # plan for this class, wait for it
+            self.pub_lock.publish(String(data=json.dumps({"class": self.args.cls})))
+            self.locked = True
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 10.0:
+                self.spin(0.2)
+                p, a = self.plan, self.state()
+                if (p and p["object"]["class"] == self.args.cls
+                        and p.get("still_since_ns") == a.get("still_since_ns")):
+                    break
+            else:
+                self.say("  no plan for a %s at this rest within 10 s" % self.args.cls)
+        a, p = self.state(), self.plan
+        checks = []
+        reason = self.safe(a)
+        checks.append(("arm ready (auto mode, enabled, no error / e-stop / safety stop)",
+                       reason is None, reason or "ok"))
+        checks.append(("arm at rest", bool(a.get("still")), "still %s" % a.get("still")))
+        sc = (a.get("speed_scale") or {}).get("auto")
+        if sc is not None:
+            self.say("  global speed (automatic mode) %.0f %%: a 20 %% move runs at about %.0f mm/s"
+                     % (100 * sc, 20 * sc * MM_S_PER_PCT))
+        tool, user = a["tool"], a["wobj"]
+        t = self.rpc.GetToolCoordWithID(tool)
+        w = self.rpc.GetWObjCoordWithID(user)
+        zero = t[0] == 0 and w[0] == 0 and all(abs(v) < 1e-6 for v in t[1:7] + w[1:7])
+        checks.append(("tool %d and work object %d have zero offsets" % (tool, user), zero,
+                       "tool %s, wobj %s" % (t[1:7], w[1:7])))
+        g = a.get("gripper") or {}
+        idx = self.args.gripper
+        checks.append(("gripper %d active, no fault" % idx,
+                       bool((g.get("active", 0) >> (idx - 1)) & 1) and g.get("fault") == 0, g))
+        cfg = self.rpc.GetGripperConfig()
+        checks.append(("controller's gripper number is %d" % idx, cfg[0] == 0 and cfg[1] == idx,
+                       cfg))
+        ok_plan = p is not None and p.get("ok") is True
+        if need_plan:
+            checks.append(("bridge plan passed every check", ok_plan,
+                           "none" if p is None else "ok %s (checks %s, IK %s)" % (
+                               p.get("ok"), p.get("checks_ok"), p.get("ik_ok"))))
+        if need_plan and self.args.cls:
+            got = p["object"]["class"] if p else None
+            checks.append(("plan is for a %s" % self.args.cls, got == self.args.cls,
+                           "plan for %s" % got))
+        if need_plan and p is not None:
+            grip = {x["step"]: x["gripper"]["pos_pct"] for x in p["steps"] if x["do"] == "gripper"}
+            want = {"open": OPEN_PCT, "close": CLOSE_PCT, "release": OPEN_PCT}
+            checks.append(("plan's gripper: open %d %%, close %d %%" % (OPEN_PCT, CLOSE_PCT),
+                           all(grip.get(k, v) == v for k, v in want.items()), grip))
+            same = (p.get("still_since_ns") == a.get("still_since_ns")
+                    and math.dist(p["start"][:3], a["flange_pose"][:3]) < 2.0)
+            checks.append(("plan made at this rest", same, "plan rest %s, arm rest %s" % (
+                p.get("still_since_ns"), a.get("still_since_ns"))))
+        for name, ok, detail in checks:
+            self.say("  [%s] %-62s %s" % ("OK" if ok else "NO", name, detail))
+        return all(ok for _, ok, _ in checks), tool, user
+
+    # --- steps -----------------------------------------------------------------
+    def movel(self, s, tool, user):
+        a = self.state()
+        start, target = list(a["flange_pose"]), s["flange"]
+        if math.dist(start[:3], target[:3]) < 0.5 and all(ang(start[i], target[i]) < 0.2
+                                                         for i in range(3, 6)):
+            self.say("  already there")
+            return
+        ik = s.get("ik") or {}
+        joints = ik.get("joints_deg")
+        if not joints or ik.get("problems"):
+            raise Stop("no checked IK for this step")
+        vel = float(s["speed_pct"])
+        if vel > self.args.max_speed_pct:
+            raise Stop("speed %.0f %% over --max-speed-pct" % vel)
+        args = ([float(v) for v in joints] + [float(v) for v in target]
+                + [tool, user, vel, 0.0, 100.0, -1.0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0,
+                   0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0])
+        if not self.args.move:
+            self.say("  would send MoveL(%s)" % [round(v, 2) if isinstance(v, float) else v
+                                               for v in args])
+            return
+        scale = (a.get("speed_scale") or {}).get("auto", 1.0)
+        if not 0.0 < scale <= 1.0:
+            scale = 1.0
+        limit = 1.5 * vel * scale * MM_S_PER_PCT + 10.0
+        table_z, tcp = self.table_z, self.tcp
+        result = {}
+
+        def send():
+            try:
+                result["err"] = proxy(self.ip, 120.0).MoveL(args)
+            except Exception as e:
+                result["exc"] = e
+        th = threading.Thread(target=send, daemon=True)
+        t0, peak = time.monotonic(), 0.0
+        dist = math.dist(start[:3], target[:3])
+        # the pendant's global speed scales every move (2026-12-14: 10 %, so 20 % gave
+        # about 10 mm/s): time limit from the scaled speed, and progress of at least
+        # 1 mm every 4 s
+        timeout = 15.0 + 3.0 * dist / max(vel * scale * MM_S_PER_PCT, 0.5)
+        progress = [(t0, dist)]
+        th.start()
+        while True:
+            rclpy.spin_once(self, timeout_sec=0.01)
+            try:
+                a = self.state()
+            except Stop as e:
+                self.stop_motion(str(e))
+            f = a["flange_pose"]
+            speed = abs(a.get("tcp_speed_mm_s", 0.0))
+            peak = max(peak, speed)
+            reason = self.safe(a)
+            if reason is None and speed > limit:
+                reason = "tool %.0f mm/s, limit %.0f" % (speed, limit)
+            if reason is None and seg_dist(f, start, target) > 15.0:
+                reason = "flange %.0f mm off the straight path" % seg_dist(f, start, target)
+            if reason is None and f[2] - tcp < table_z + 3.0:
+                reason = "fingertips %.0f mm above the table" % (f[2] - tcp - table_z)
+            now = time.monotonic()
+            left = math.dist(f[:3], target[:3])
+            if left < progress[-1][1] - 1.0:
+                progress.append((now, left))
+            if reason is None and now - progress[-1][0] > 4.0 and left > 2.0:
+                reason = "no progress for 4 s, %.0f mm from the target" % left
+            if reason is None and now - t0 > timeout:
+                reason = "move took longer than %.0f s" % timeout
+            if reason:
+                self.stop_motion(reason)
+            if not th.is_alive():
+                if "exc" in result:
+                    self.stop_motion("MoveL call failed: %s" % result["exc"])
+                if result.get("err") != 0:
+                    self.stop_motion("MoveL refused, error %s" % result.get("err"))
+                if (math.dist(f[:3], target[:3]) < 2.0 and a.get("still")
+                        and all(ang(f[i], target[i]) < 1.0 for i in range(3, 6))):
+                    break
+        self.say("  done in %.1f s (%.0f mm, %.0f mm/s on average), peak %.0f mm/s, at %s" % (
+            time.monotonic() - t0, dist, dist / max(time.monotonic() - t0, 1e-3), peak,
+            [round(v, 1) for v in a["flange_pose"]]))
+
+    def gripper(self, s):
+        g = s["gripper"]
+        if g["index"] != self.args.gripper:
+            raise Stop("plan's gripper %d is not --gripper %d" % (g["index"], self.args.gripper))
+        # the controller checks the types: as the SDK sends them (rotNum is a double)
+        call = (int(g["index"]), int(g["pos_pct"]), int(g["speed_pct"]), int(g["force_pct"]),
+                int(g["max_time_ms"]), 0, 0, 0.0, 0, 0)
+        if not self.args.move:
+            self.say("  would send MoveGripper%s" % (call,))
+            return None
+        end = time.monotonic() + 2.0                # the fault flag flickers while idle
+        while self.state()["gripper"]["fault"] != 0:
+            if time.monotonic() > end:
+                raise Stop("gripper fault %s" % self.state()["gripper"])
+            rclpy.spin_once(self, timeout_sec=0.05)
+        reason = self.safe(self.state())
+        if reason:
+            raise Stop(reason)
+        err = self.rpc.MoveGripper(*call)
+        if err != 0:
+            raise Stop("MoveGripper refused, error %s" % err)
+        # right after a command the position can read 0 for a moment (seen
+        # 2026-12-14 and in the first gripper test): wait for the done flag to show
+        # motion (0), then for a final value (1, 2, 3) with the position steady
+        t0, seen_moving, last, last_t = time.monotonic(), False, None, time.monotonic()
+        while True:
+            rclpy.spin_once(self, timeout_sec=0.02)
+            gs = self.state()["gripper"]
+            now = time.monotonic()
+            if gs["fault"] != 0 and now - t0 > 0.3:
+                raise Stop("gripper fault while moving: %s" % gs)
+            if gs["motion_done"] == 0:
+                seen_moving = True
+            if gs["position_pct"] != last:
+                last, last_t = gs["position_pct"], now
+            final = gs["motion_done"] in (1, 2, 3) and now - last_t > 0.3
+            if final and (seen_moving or now - t0 > 1.5):
+                break
+            if now - t0 > g["max_time_ms"] / 1000.0 + 1.5:
+                raise Stop("gripper did not finish within %.1f s: %s" % (
+                    g["max_time_ms"] / 1000, gs))
+        self.say("  fingers at %d %% (0 open, 100 closed), done flag %d, %.1f s" % (
+            gs["position_pct"], gs["motion_done"], time.monotonic() - t0))
+        if g["pos_pct"] <= 3 and gs["position_pct"] > 3:
+            raise Stop("gripper did not open (reads %d %%)" % gs["position_pct"])
+        return gs
+
+    def wait_replan(self, old):
+        """The bridge's plan made at this rest, for the locked object."""
+        if not self.args.move:
+            self.say("  would wait for the bridge's plan from this view")
+            return None
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 15.0:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            a, p = self.state(), self.plan
+            if (p and p is not old and a.get("still") and p.get("locked")
+                    and p.get("still_since_ns") == a.get("still_since_ns")
+                    and p["object"]["class"] == old["object"]["class"]
+                    and math.hypot(p["grasp"]["x"] - old["grasp"]["x"],
+                                   p["grasp"]["y"] - old["grasp"]["y"]) < 40.0):
+                if not p.get("ok"):
+                    raise Stop("new plan from this view did not pass: %s" % [
+                        (s["step"], s.get("problems"), (s.get("ik") or {}).get("problems"))
+                        for s in p["steps"] if s.get("problems") or
+                        (s.get("ik") or {}).get("problems")])
+                d = math.hypot(p["grasp"]["x"] - old["grasp"]["x"],
+                               p["grasp"]["y"] - old["grasp"]["y"])
+                self.say("  new plan: grasp x %.1f y %.1f z %.1f (%.1f mm from the first), "
+                         "jaws %.0f deg" % (p["grasp"]["x"], p["grasp"]["y"], p["grasp"]["z"], d,
+                                            p["grasp"]["jaw_deg"]))
+                return p
+        raise Stop("no new plan for the object from this view within 15 s")
+
+    def pause(self, name):
+        if not self.args.move or name not in self.args.pause_after:
+            return
+        self.say("PAUSED after %s: waiting for %s" % (name, self.args.go_file))
+        pose = list(self.state()["flange_pose"])
+        while not os.path.exists(self.args.go_file):
+            rclpy.spin_once(self, timeout_sec=0.1)
+            a = self.state()
+            reason = self.safe(a)
+            if reason or math.dist(a["flange_pose"][:3], pose[:3]) > 2.0:
+                raise Stop(reason or "arm moved while paused")
+        os.remove(self.args.go_file)
+        self.say("continuing")
+
+    def countdown(self):
+        self.say("MOVING IN 5 s. Operator at the emergency stop, nobody near the arm.")
+        for i in range(5, 0, -1):
+            self.say("  %d ..." % i)
+            self.spin(1.0)
+            reason = self.safe(self.state())
+            if reason:
+                raise Stop(reason)
+
+    def run_home(self):
+        """One MoveL to the taught home pose, checked like a plan step."""
+        ok, tool, user = self.readiness(need_plan=False)
+        sys.path.insert(0, HERE)
+        import pick_plan
+        spec = importlib.util.spec_from_file_location(
+            "fr5_bridge_node", os.path.join(os.path.dirname(HERE), "ros", "fr5_bridge_node.py"))
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        cell = pick_plan.load_cell(self.args.workcell)
+        if not (cell.get("home") or {}).get("flange"):
+            raise Stop("no home pose taught")
+        t0 = time.monotonic()
+        while self.status is None and time.monotonic() - t0 < 5.0:   # 2 Hz topic
+            self.spin(0.1)
+        st = self.status
+        if not st or (st.get("cell") or {}).get("table_z_mm") is None:
+            raise Stop("no sorter status (table height, fingertip length)")
+        self.table_z, self.tcp = st["cell"]["table_z_mm"], st["cell"]["tcp_length_mm"]
+        a = self.state()
+        home = [float(v) for v in cell["home"]["flange"]]
+        tops = [o["base_mm"]["z_top"] for o in st.get("objects", []) if o.get("base_mm")]
+        top = max(tops + [self.table_z + (cell.get("bin_wall_top_mm") or 0.0),
+                          self.table_z + TALLEST_OBJECT_MM])
+        steps = [{"step": "start", "do": "MoveL", "flange": [float(v) for v in a["flange_pose"]],
+                  "tip_z": a["flange_pose"][2] - self.tcp, "speed_pct": 0.0, "carry": False},
+                 {"step": "home", "do": "MoveL", "flange": home, "tip_z": home[2] - self.tcp,
+                  "speed_pct": cell["speed_pct"]["travel"], "carry": False,
+                  "why": "taught home pose"}]
+        info = {"top_all_z": top, "top_others_z": top, "hang_mm": 0.0}
+        ok_checks = pick_plan.check(steps, info, cell, self.table_z)
+        ctl = bridge.ReadOnlyController(self.ip)
+        limits = bridge.read_limits(ctl, a["joints_deg"])
+        ok_ik = bridge.ik_check(ctl, limits, bridge.IK_DEFAULTS, steps[1:], a["flange_pose"],
+                                a["joints_deg"])
+        s, ik = steps[1], steps[1]["ik"]
+        sc = (a.get("speed_scale") or {}).get("auto", 1.0)
+        self.say("\nhome: from %s\n      to   %s, %.0f %% (about %.0f mm/s at global speed "
+                 "%.0f %%)" % ([round(v, 1) for v in a["flange_pose"]], [round(v, 1) for v in home],
+                               s["speed_pct"], s["speed_pct"] * sc * MM_S_PER_PCT, 100 * sc))
+        self.say("  fingertips %.0f -> %.0f mm above the table; needs %.0f (bin walls / tallest "
+                 "object + %.0f)" % (steps[0]["tip_z"] - self.table_z, s["tip_z"] - self.table_z,
+                                     top + cell["clearance_mm"] - self.table_z,
+                                     cell["clearance_mm"]))
+        self.say("  checks: %s; IK: %d samples, |J5| >= %.0f, joint-limit margin %.0f deg, "
+                 "largest joint step %.1f deg %s" % (
+                     "ok" if ok_checks else [x.get("problems") for x in steps], ik["samples"],
+                     ik["min_j5_deg"], ik["min_limit_margin_deg"], ik["max_step_deg"],
+                     ik["problems"] or "ok"))
+        if not (ok_checks and ok_ik):
+            raise Stop("home move did not pass its checks")
+        if self.args.move:
+            if not ok:
+                raise Stop("not ready")
+            self.countdown()
+        elif not ok:
+            self.say("NOT READY: showing the command anyway")
+        self.say("home     %s" % s["why"])
+        self.movel(s, tool, user)
+        self.say("done")
+
+    def run_up(self):
+        """One MoveL straight up by --up mm (orientation kept)."""
+        ok, tool, user = self.readiness(need_plan=False)
+        spec = importlib.util.spec_from_file_location(
+            "fr5_bridge_node", os.path.join(os.path.dirname(HERE), "ros", "fr5_bridge_node.py"))
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        t0 = time.monotonic()
+        while self.status is None and time.monotonic() - t0 < 5.0:
+            self.spin(0.1)
+        st = self.status
+        if not st or (st.get("cell") or {}).get("table_z_mm") is None:
+            raise Stop("no sorter status (table height, fingertip length)")
+        self.table_z, self.tcp = st["cell"]["table_z_mm"], st["cell"]["tcp_length_mm"]
+        a = self.state()
+        start = [float(v) for v in a["flange_pose"]]
+        target = start[:2] + [start[2] + self.args.up] + start[3:]
+        if target[2] > 600.0:
+            raise Stop("flange z %.0f above the work cell (600)" % target[2])
+        s = {"step": "up", "do": "MoveL", "flange": target, "speed_pct": 10.0,
+             "tip_z": target[2] - self.tcp, "why": "straight up %.0f mm" % self.args.up}
+        ctl = bridge.ReadOnlyController(self.ip)
+        limits = bridge.read_limits(ctl, a["joints_deg"])
+        ok_ik = bridge.ik_check(ctl, limits, bridge.IK_DEFAULTS, [s], start, a["joints_deg"])
+        ik = s["ik"]
+        self.say("\nup: from %s\n    to   %s, 10 %%; fingertips %.0f -> %.0f mm above the "
+                 "table; IK: %d samples, |J5| >= %.0f, joint-limit margin %.0f deg %s" % (
+                     [round(v, 1) for v in start], [round(v, 1) for v in target],
+                     start[2] - self.tcp - self.table_z, s["tip_z"] - self.table_z,
+                     ik["samples"], ik["min_j5_deg"], ik["min_limit_margin_deg"],
+                     ik["problems"] or "ok"))
+        if not ok_ik:
+            raise Stop("up move did not pass its IK check")
+        if self.args.move:
+            if not ok:
+                raise Stop("not ready")
+            self.countdown()
+        elif not ok:
+            self.say("NOT READY: showing the command anyway")
+        self.say("up       %s" % s["why"])
+        self.movel(s, tool, user)
+        self.say("done")
+
+    def run(self):
+        if self.args.up:
+            return self.run_up()
+        if self.args.home:
+            return self.run_home()
+        ok, tool, user = self.readiness()
+        plan = self.plan
+        if plan is None:
+            raise Stop("no plan from the bridge")
+        self.table_z, self.tcp = plan["table_z_mm"], plan["tcp_length_mm"]
+        if not ok:
+            if self.args.move:
+                raise Stop("not ready")
+            self.say("NOT READY: showing the commands anyway")
+        o = plan["object"]
+        self.say("\n%s #%d -> bin %s, %s" % (o["class"], o["id"], o["bin"],
+                                             "MOVING" if self.args.move else "show only"))
+        if self.args.move:
+            self.countdown()
+            self.lock(plan)
+        steps, i = plan["steps"], 0
+        while i < len(steps):
+            s = steps[i]
+            self.say("%-8s %s" % (s["step"], s.get("why", "")))
+            if s["do"] == "MoveL":
+                if s["step"] == "down" and self.args.move:
+                    gs = self.state()["gripper"]
+                    if gs["position_pct"] > 3 or gs["motion_done"] not in (1, 3):
+                        raise Stop("not going down: the gripper does not read open (%s)" % gs)
+                self.movel(s, tool, user)
+            elif s["do"] == "gripper":
+                gs = self.gripper(s)
+                if s["step"] == "close" and gs is not None:
+                    holding = gs["motion_done"] == 2 or gs["position_pct"] < 97
+                    if not holding:
+                        self.say("  MISSED: fingers fully closed")
+                        self.gripper(dict(s, gripper=dict(s["gripper"], pos_pct=0)))
+                        above = next(x for x in steps if x["step"] == "above")
+                        self.movel(dict(above, speed_pct=min(above["speed_pct"], 10.0)),
+                                   tool, user)
+                        raise Stop("missed the %s" % o["class"])
+                    self.say("  holding")
+            elif s["do"] == "wait":
+                new = self.wait_replan(plan)
+                if new is not None:
+                    plan = self.plan = new
+                    steps = new["steps"]
+                    i = next(k for k, x in enumerate(steps) if x["step"] == "replan")
+            else:
+                raise Stop(s.get("why", "step %s" % s["do"]))
+            self.pause(s["step"])
+            if s["step"] == self.args.until:
+                self.say("stopped after %s (--until)" % s["step"])
+                break
+            i += 1
+        self.unlock()
+        self.say("done")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--move", action="store_true", help="MOVE THE ARM (else show only)")
+    ap.add_argument("--until", help="stop after this step (e.g. look, lift)")
+    ap.add_argument("--pause-after", default="", type=lambda t: [x for x in t.split(",") if x],
+                    help="steps after which to wait for --go-file")
+    ap.add_argument("--go-file", default=os.path.expanduser("~/pick_go"))
+    ap.add_argument("--cls", help="pick an object of this class (else the sorter's next one)")
+    ap.add_argument("--home", action="store_true", help="only move to the taught home pose")
+    ap.add_argument("--up", type=float, help="only move straight up by this many mm")
+    ap.add_argument("--workcell", default=os.path.join(os.path.dirname(HERE), "config",
+                                                       "workcell.json"))
+    ap.add_argument("--gripper", type=int, default=3, help="gripper number on the controller")
+    ap.add_argument("--max-speed-pct", type=float, default=30.0)
+    args = ap.parse_args()
+    if os.path.exists(args.go_file):
+        os.remove(args.go_file)
+    rclpy.init()
+    node = Runner(args)
+
+    def interrupt(signum, frame):
+        raise Stop("interrupted")
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    code = 0
+    try:
+        node.run()
+    except Exception as e:                  # Stop, or anything unexpected: stop the arm
+        code = 1
+        if args.move:
+            try:
+                node.stop_rpc.StopMotion()
+            except Exception:
+                pass
+        print("STOPPED: %s%s" % ("" if isinstance(e, Stop) else "unexpected error: ", e),
+              flush=True)
+    finally:
+        try:
+            node.unlock()
+        except Exception:
+            pass
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

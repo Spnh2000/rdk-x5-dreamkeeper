@@ -7,6 +7,10 @@ ReadOnlyController, which refuses every method not on its read-only list.
 
 In:   /sorter/status   the sorter's next object, its grasp plan, everything in view
       /fr5/state       flange pose, joints, still (fr5_state_node.py)
+      /fr5_bridge/lock JSON {"class", "x", "y"} (latched; empty: none): plan for that
+                       object (same class, grasp within 40 mm) instead of the sorter's
+                       next one, so a pick keeps its object when the view changes;
+                       {"class"} alone: the graspable object of that class
 Out:  /fr5_bridge/plan JSON: the steps, their checks and the IK check (latched)
 
 A plan is made when the arm rests and the sorter's next object has a grasp,
@@ -90,6 +94,76 @@ def rpy_interp(a, b, t):
     return out
 
 
+IK_DEFAULTS = {"ik_step_mm": 20.0, "ik_step_deg": 5.0, "joint_margin_deg": 3.0,
+               "max_joint_step_deg": 15.0, "min_j5_deg": 5.0}
+
+
+def read_limits(ctl, joints):
+    """Joint soft limits [(min, max)] x 6 from the controller: interleaved or all
+    minima first, whichever holds the current joints."""
+    r = ctl.call("GetJointSoftLimitDeg", 1)
+    if r[0] != 0:
+        raise RuntimeError("GetJointSoftLimitDeg error %s" % r[0])
+    v = [float(x) for x in r[1:13]]
+    for lim in ([(v[2 * i], v[2 * i + 1]) for i in range(6)],
+                [(v[i], v[i + 6]) for i in range(6)]):
+        if all(lo < x < hi for x, (lo, hi) in zip(joints, lim)):
+            return lim
+    raise RuntimeError("joint soft limits %s do not hold the current joints %s" % (v, joints))
+
+
+def ik_check(ctl, limits, p, steps, start_pose, start_joints):
+    """Samples every MoveL (read-only IK calls); adds "ik" to each and returns
+    True if all pass. p: IK_DEFAULTS-like limits."""
+    ok = True
+    ref, prev = [float(x) for x in start_joints], list(start_pose)
+    for s in steps:
+        if s["do"] != "MoveL":
+            continue
+        target = s["flange"]
+        dist = math.dist(prev[:3], target[:3])
+        ang = max(abs((target[i] - prev[i] + 180.0) % 360.0 - 180.0) for i in range(3, 6))
+        n = max(2, math.ceil(dist / p["ik_step_mm"]), math.ceil(ang / p["ik_step_deg"]))
+        r = {"samples": n, "max_step_deg": 0.0, "min_j5_deg": 180.0,
+             "min_limit_margin_deg": 360.0, "problems": []}
+        for k in range(1, n + 1):
+            pose = rpy_interp(prev, target, k / n)
+            try:
+                out = ctl.call("GetInverseKinRef", 0, [float(v) for v in pose], ref)
+            except (OSError, xmlrpc.client.Error) as e:
+                r["problems"].append("IK call failed: %s" % e)
+                break
+            if out[0] != 0:
+                r["problems"].append("no IK solution at sample %d/%d (error %s)" % (k, n,
+                                                                                   out[0]))
+                break
+            j = [float(v) for v in out[1:7]]
+            r["max_step_deg"] = max(r["max_step_deg"],
+                                    max(abs(a - b) for a, b in zip(j, ref)))
+            r["min_j5_deg"] = min(r["min_j5_deg"], abs(j[4]))
+            r["min_limit_margin_deg"] = min(r["min_limit_margin_deg"], min(
+                min(v - lo, hi - v) for v, (lo, hi) in zip(j, limits)))
+            ref = j
+        if not r["problems"]:
+            if r["min_limit_margin_deg"] < p["joint_margin_deg"]:
+                r["problems"].append("a joint within %.1f deg of its soft limit"
+                                     % r["min_limit_margin_deg"])
+            if r["max_step_deg"] > p["max_joint_step_deg"]:
+                r["problems"].append("a joint jumps %.0f deg between samples (wrist flip?)"
+                                     % r["max_step_deg"])
+            if r["min_j5_deg"] < p["min_j5_deg"]:
+                r["problems"].append("J5 at %.1f deg (wrist singularity)" % r["min_j5_deg"])
+        r["joints_deg"] = ref            # full precision: MoveL gets these
+        for k in ("max_step_deg", "min_j5_deg", "min_limit_margin_deg"):
+            r[k] = round(r[k], 1)
+        s["ik"] = r
+        ok &= not r["problems"]
+        if r["problems"]:
+            break                 # the rest would start from a wrong reference
+        prev = target
+    return bool(ok)
+
+
 class Bridge(Node):
     def __init__(self):
         super().__init__("fr5_bridge")
@@ -110,15 +184,10 @@ class Bridge(Node):
         import pick_plan
         from camera_model import CameraModel
         self.pp = pick_plan
-        path = self.get_parameter("workcell").value
-        self.cell = pick_plan.load_cell(path if os.path.exists(path) else None)
+        self.cell_path, self.cell_mtime = self.get_parameter("workcell").value, None
         self.X = CameraModel(self.get_parameter("calib_dir").value).X
-        taught = [k for k, v in self.cell["bins"].items() if v]
-        log.info("DRY RUN: plans and checks only, nothing is sent to the arm. Workcell %s; "
-                 "bins taught: %s; home %s; speeds %s %%, limit %.0f %%" % (
-                     path if os.path.exists(path) else "(defaults)", ", ".join(taught) or "none",
-                     "taught" if self.cell.get("home") else "not taught",
-                     self.cell["speed_pct"], self.cell["max_speed_pct"]))
+        log.info("DRY RUN: plans and checks only, nothing is sent to the arm")
+        self.load_cell()
 
         self.ctl, self.limits, self.ik_ok = None, None, None
         ip = os.environ.get("FR5_IP")
@@ -127,13 +196,32 @@ class Bridge(Node):
         else:
             log.warning("no IK check (FR5_IP not set or ik:=false): reach and joint limits "
                         "are not checked")
-        self.arm, self.arm_t, self.last_key = None, None, None
+        self.arm, self.arm_t, self.last_key, self.lock = None, None, None, None
         self.pub = self.create_publisher(String, self.get_parameter("plan_topic").value,
                                          QoSProfile(depth=1,
                                                     durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(String, self.get_parameter("arm_topic").value, self.on_arm, 10)
         self.create_subscription(String, self.get_parameter("status_topic").value,
                                  self.on_status, 10)
+        self.create_subscription(String, "/fr5_bridge/lock", self.on_lock, QoSProfile(
+            depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+    def load_cell(self):
+        """(Re)reads the workcell file when it changed (poses taught while this
+        node runs); True if it did."""
+        path = self.cell_path
+        mtime = os.path.getmtime(path) if os.path.exists(path) else 0.0
+        if mtime == self.cell_mtime:
+            return False
+        self.cell = self.pp.load_cell(path if mtime else None)
+        self.cell_mtime = mtime
+        taught = [k for k, v in self.cell["bins"].items() if v]
+        self.get_logger().info("workcell %s: bins taught: %s; home %s; speeds %s %%, limit "
+                               "%.0f %%" % (path if mtime else "(defaults)",
+                                            ", ".join(taught) or "none",
+                                            "taught" if self.cell.get("home") else "not taught",
+                                            self.cell["speed_pct"], self.cell["max_speed_pct"]))
+        return True
 
     # --- controller (read-only) -------------------------------------------
     def controller_ready(self):
@@ -154,21 +242,7 @@ class Bridge(Node):
             self.ik_ok = False
             return False
         try:
-            r = self.ctl.call("GetJointSoftLimitDeg", 1)
-            if r[0] != 0:
-                raise RuntimeError("GetJointSoftLimitDeg error %s" % r[0])
-            v = [float(x) for x in r[1:13]]
-            # (min, max) per joint, either interleaved or all minima first: the one
-            # that holds the current joints
-            j = a["joints_deg"]
-            for lim in ([(v[2 * i], v[2 * i + 1]) for i in range(6)],
-                        [(v[i], v[i + 6]) for i in range(6)]):
-                if all(lo < x < hi for x, (lo, hi) in zip(j, lim)):
-                    self.limits = lim
-                    break
-            else:
-                raise RuntimeError("joint soft limits %s do not hold the current joints %s"
-                                   % (v, j))
+            self.limits = read_limits(self.ctl, a["joints_deg"])
             r = self.ctl.call("GetForwardKin", [float(x) for x in a["joints_deg"]])
             if r[0] != 0:
                 raise RuntimeError("GetForwardKin error %s" % r[0])
@@ -189,58 +263,34 @@ class Bridge(Node):
         return self.ik_ok
 
     def ik_check(self, steps, start_pose, start_joints):
-        """Samples every MoveL; adds "ik" to each and returns True if all pass."""
-        p, ok = self.p, True
-        ref, prev = [float(x) for x in start_joints], list(start_pose)
-        for s in steps:
-            if s["do"] != "MoveL":
-                continue
-            target = s["flange"]
-            dist = math.dist(prev[:3], target[:3])
-            ang = max(abs((target[i] - prev[i] + 180.0) % 360.0 - 180.0) for i in range(3, 6))
-            n = max(2, math.ceil(dist / p["ik_step_mm"]), math.ceil(ang / p["ik_step_deg"]))
-            r = {"samples": n, "max_step_deg": 0.0, "min_j5_deg": 180.0,
-                 "min_limit_margin_deg": 360.0, "problems": []}
-            for k in range(1, n + 1):
-                pose = rpy_interp(prev, target, k / n)
-                try:
-                    out = self.ctl.call("GetInverseKinRef", 0, [float(v) for v in pose], ref)
-                except (OSError, xmlrpc.client.Error) as e:
-                    r["problems"].append("IK call failed: %s" % e)
-                    break
-                if out[0] != 0:
-                    r["problems"].append("no IK solution at sample %d/%d (error %s)" % (k, n,
-                                                                                       out[0]))
-                    break
-                j = [float(v) for v in out[1:7]]
-                r["max_step_deg"] = max(r["max_step_deg"],
-                                        max(abs(a - b) for a, b in zip(j, ref)))
-                r["min_j5_deg"] = min(r["min_j5_deg"], abs(j[4]))
-                r["min_limit_margin_deg"] = min(r["min_limit_margin_deg"], min(
-                    min(v - lo, hi - v) for v, (lo, hi) in zip(j, self.limits)))
-                ref = j
-            if not r["problems"]:
-                if r["min_limit_margin_deg"] < p["joint_margin_deg"]:
-                    r["problems"].append("a joint within %.1f deg of its soft limit"
-                                         % r["min_limit_margin_deg"])
-                if r["max_step_deg"] > p["max_joint_step_deg"]:
-                    r["problems"].append("a joint jumps %.0f deg between samples (wrist flip?)"
-                                         % r["max_step_deg"])
-                if r["min_j5_deg"] < p["min_j5_deg"]:
-                    r["problems"].append("J5 at %.1f deg (wrist singularity)" % r["min_j5_deg"])
-            r["joints_deg"] = [round(v, 1) for v in ref]
-            for k in ("max_step_deg", "min_j5_deg", "min_limit_margin_deg"):
-                r[k] = round(r[k], 1)
-            s["ik"] = r
-            ok &= not r["problems"]
-            if r["problems"]:
-                break                 # the rest would start from a wrong reference
-            prev = target
-        return bool(ok)
+        return ik_check(self.ctl, self.limits, self.p, steps, start_pose, start_joints)
 
     # --- ROS ---------------------------------------------------------------
     def on_arm(self, msg):
         self.arm, self.arm_t = json.loads(msg.data), time.monotonic()
+
+    def on_lock(self, msg):
+        self.lock = json.loads(msg.data) if msg.data.strip() else None
+        self.last_key = None
+        self.get_logger().info("locked on %s" % self.lock if self.lock else "lock cleared")
+
+    def locked_object(self, st):
+        """The graspable object of the lock's class whose grasp is nearest the
+        lock's point, within 40 mm; None if there is none."""
+        best, best_d = None, 40.0
+        for o in st.get("objects", []):
+            g = o.get("grasp")
+            if o.get("class") != self.lock["class"] or not g or not o.get("base_mm"):
+                continue
+            if "x" not in self.lock:
+                if st.get("next") and st["next"].get("id") == o["id"]:
+                    return o                  # the sorter's choice if it is of this class
+                best = best or o
+                continue
+            d = math.hypot(g["x"] - self.lock["x"], g["y"] - self.lock["y"])
+            if d < best_d:
+                best, best_d = o, d
+        return best
 
     def on_status(self, msg):
         st = json.loads(msg.data)
@@ -248,10 +298,15 @@ class Bridge(Node):
         if (a is None or time.monotonic() - self.arm_t > ARM_MAX_AGE_S or not a.get("fresh")
                 or not a.get("still")):
             return
-        nxt = st.get("next")
+        nxt = self.locked_object(st) if self.lock else st.get("next")
         if not nxt or not nxt.get("grasp") or not nxt.get("base_mm"):
+            if self.lock:
+                self.get_logger().warning("locked object (%s) has no grasp in this view"
+                                          % self.lock, throttle_duration_sec=5.0)
             return
         key = (nxt["id"], nxt["class"], a.get("still_since_ns"))
+        if self.load_cell():
+            self.last_key = None              # plan again with the new poses
         if key == self.last_key:
             return
         self.last_key = key
@@ -272,6 +327,8 @@ class Bridge(Node):
             ik = self.ik_check(steps, start, a["joints_deg"])
         plan = {"dry_run": True, "object": {"id": nxt["id"], "class": nxt["class"],
                                             "bin": nxt["bin"]},
+                "grasp": g, "still_since_ns": a.get("still_since_ns"), "locked": bool(self.lock),
+                "gripper_now": a.get("gripper"),
                 "checks_ok": ok, "ik_ok": ik, "ok": bool(ok and ik), "info": info,
                 "tcp_length_mm": tcp, "table_z_mm": table_z, "start": start, "steps": steps}
         self.pub.publish(String(data=json.dumps(plan)))
@@ -295,9 +352,14 @@ class Bridge(Node):
                             "%2.0f %%%s%s" % (i, s["step"], f[0], f[1], f[2], f[5], s["tip_z"],
                                              s["speed_pct"], ikt, "".join(
                                                  " | " + p for p in s["problems"])))
+            elif s["do"] == "gripper":
+                g = s["gripper"]
+                rows.append("%2d %-8s MoveGripper(%d, pos %d %%, speed %d %%, force %d %%) | %s | "
+                            "expect: %s" % (i, s["step"], g["index"], g["pos_pct"], g["speed_pct"],
+                                            g["force_pct"], s["why"], g["expect"]))
             else:
                 rows.append("%2d %-8s %-6s %s%s" % (i, s["step"], s["do"], s["why"], "".join(
-                    " | " + p for p in s.get("problems", []))))
+                    " | " + p for p in s.get("problems", []) if p != s["why"])))
         self.get_logger().info("\n".join(rows))
 
 

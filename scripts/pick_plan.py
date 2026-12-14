@@ -51,8 +51,18 @@ CELL = {
     "workspace": {"x_mm": [-750.0, -100.0], "y_mm": [-450.0, 450.0],
                   "flange_z_mm": [120.0, 600.0]},
     "min_tip_above_table_mm": 5.0,
+    "bin_wall_top_mm": None,      # tallest bin wall above the table; None: not known
     "home": None,
     "bins": {"A": None, "B": None, "C": None, "D": None},
+    # the Jodell gripper, driven by the controller (SDK MoveGripper: position,
+    # speed and force in percent), number 3 on the controller (GetGripperConfig;
+    # also the first gripper test). 0 % = OPEN (40 mm), 100 % = CLOSED, as on a
+    # Robotiq gripper (2026-12-14: a "100 %" sent as "open" left the fingers
+    # closed). Done flag 3 = at the position with nothing between the fingers,
+    # 2 = stopped on an object while closing
+    "gripper": {"index": 3, "open_pct": 0, "close_pct": 100, "speed_pct": 50,
+                "force_pct": {"default": 50, "banana": 30}, "max_time_ms": 3000,
+                "holding_flag": 2},
 }
 DOWN_RX, DOWN_RY = 180.0, 0.0
 
@@ -136,29 +146,49 @@ def sequence(target, grasp, objects, cell, table_z, tcp, start, X):
          % cell["look_camera_height_mm"])
     other("replan", "wait", "arm at rest; the sorter plans the same object again (same class, "
           "within 30 mm); the steps below use that plan")
-    other("open", "gripper", "open %.0f mm" % grasp["open_mm"], open_mm=grasp["open_mm"])
+    gr = cell["gripper"]
+    force = gr["force_pct"].get(target["class"], gr["force_pct"]["default"])
+
+    def grip(name, pct, why, expect):
+        other(name, "gripper", why, gripper={"index": gr["index"], "pos_pct": pct,
+                                             "speed_pct": gr["speed_pct"], "force_pct": force,
+                                             "max_time_ms": gr["max_time_ms"],
+                                             "expect": expect})
+
+    grip("open", gr["open_pct"], "open %.0f mm" % grasp["open_mm"], "open, no fault")
     move("above", grasp["x"], grasp["y"], tip_travel, rz, sp["travel"],
          "fingertips %.0f mm above the grasp point" % (tip_travel - grasp["z"]))
     move("down", grasp["x"], grasp["y"], grasp["z"], rz, sp["grasp"],
          "straight down into the column the grasp planner checked")
-    other("close", "gripper", "close on the %s" % target["class"], open_mm=0.0)
+    grip("close", gr["close_pct"], "close on the %s" % target["class"],
+         "done flag %d (holding); 3 = missed: open, back up, stop" % gr["holding_flag"])
     carrying = True
-    move("lift", grasp["x"], grasp["y"], tip_carry, rz, sp["lift"],
-         "carried object %.0f mm below the fingertips clears the others by %.0f mm"
-         % (hang, clear))
     b = cell["bins"].get(target["bin"])
+    wall = cell.get("bin_wall_top_mm")
     if b:
         bf = b["flange"]
-        move("to bin", bf[0], bf[1], tip_carry, rz, sp["travel"],
-             "bin %s at carry height" % target["bin"])
-        lower = bf[2] - tcp < tip_carry - 1e-6
+        # the bins are not seen by the camera: the carried object goes over them
+        # with its lowest point clearance_mm above the walls, and the fingertips at
+        # least at the taught release height; lifted straight up to that height
+        # first, so the sideways move is level
+        tip_bin = max(tip_carry, bf[2] - tcp,
+                      table_z + (wall if wall is not None else 0.0) + clear + hang)
+        info["tip_bin_z"] = tip_bin
+        move("lift", grasp["x"], grasp["y"], tip_bin, rz, sp["lift"],
+             "carried object (%.0f mm below the fingertips) clears the other objects and "
+             "the bin walls by %.0f mm" % (hang, clear))
+        move("to bin", bf[0], bf[1], tip_bin, rz, sp["travel"], "over bin %s" % target["bin"])
+        lower = bf[2] - tcp < tip_bin - 1e-6
         if lower:
             move("lower", bf[0], bf[1], bf[2] - tcp, rz, sp["bin"], "to the taught release pose")
-        other("release", "gripper", "open %.0f mm" % grasp["open_mm"], open_mm=grasp["open_mm"])
+        grip("release", gr["open_pct"], "open %.0f mm" % grasp["open_mm"], "open, no fault")
         carrying = False
         if lower:
-            move("up", bf[0], bf[1], tip_carry, rz, sp["bin"], "straight up")
+            move("up", bf[0], bf[1], tip_bin, rz, sp["bin"], "straight up")
     else:
+        move("lift", grasp["x"], grasp["y"], tip_carry, rz, sp["lift"],
+             "carried object %.0f mm below the fingertips clears the others by %.0f mm"
+             % (hang, clear))
         other("to bin", "missing", "bin %s not taught (scripts/teach_pose.py bin_%s)"
               % (target["bin"], target["bin"]))
         carrying = False
@@ -184,6 +214,8 @@ def check(steps, info, cell, table_z):
         s["problems"] = pr = []
         if s["do"] == "missing":
             pr.append(s["why"])
+        if s["step"] == "to bin" and cell.get("bin_wall_top_mm") is None:
+            pr.append("bin wall height not set (bin_wall_top_mm)")
         if s["do"] != "MoveL":
             ok &= not pr
             continue
@@ -238,6 +270,7 @@ def _self_test():
 
     cell = load_cell()
     cell["bins"]["D"] = {"flange": [-200.0, -350.0, 250.0, 180.0, 0.0, 0.0]}
+    cell["bin_wall_top_mm"] = 60.0
     ruler = {"id": 3, "class": "ruler", "bin": "D", "base_mm": {"z_top": table + 34}}
     mug = {"id": 1, "class": "cup", "bin": "A", "base_mm": {"z_top": table + 95}}
     g = {"x": -357.6, "y": 192.8, "z": table + 17, "approach_z": table + 97, "rz_deg": 18.4,
@@ -252,6 +285,17 @@ def _self_test():
            abs(info["tip_travel_z"] - (table + 135)) < 1e-9, "%.1f" % info["tip_travel_z"])
     check_("ruler: carry = mug + 40 + 17 mm hang",
            abs(info["tip_carry_z"] - (table + 95 + 40 + 17)) < 1e-9, "%.1f" % info["tip_carry_z"])
+    tb = next(s for s in steps if s["step"] == "to bin")
+    check_("ruler: bin lower than carry -> over it at carry, then lower",
+           abs(tb["tip_z"] - info["tip_carry_z"]) < 1e-9 and "lower" in names, tb["tip_z"])
+    cell_hi = load_cell()
+    cell_hi["bins"]["D"] = {"flange": [-200.0, -350.0, 400.0, 180.0, 0.0, 0.0]}
+    cell_hi["bin_wall_top_mm"] = 60.0
+    st, inf = sequence(ruler, g, [ruler, mug], cell_hi, table, tcp, low_start, X)
+    tb = next(s for s in st if s["step"] == "to bin")
+    check_("ruler: release pose above carry -> over the bin at its height",
+           abs(tb["tip_z"] - (400 - tcp)) < 1e-9 and "lower" not in [s["step"] for s in st]
+           and check(st, inf, cell_hi, table), tb["tip_z"])
     banana = {"id": 5, "class": "banana", "bin": "B", "base_mm": {"z_top": table + 35}}
     gb = dict(g, z=table + 15, approach_z=table + 95)
     steps, info = sequence(banana, gb, [banana, mug], cell, table, tcp, low_start, X)
@@ -263,6 +307,7 @@ def _self_test():
     # a bin outside the workspace box and a too-fast speed are caught
     cell2 = load_cell()
     cell2["bins"]["D"] = {"flange": [-200.0, -500.0, 250.0, 180.0, 0.0, 0.0]}
+    cell2["bin_wall_top_mm"] = 60.0
     cell2["speed_pct"]["grasp"] = 60.0
     steps, info = sequence(ruler, g, [ruler, mug], cell2, table, tcp, low_start, X)
     check(steps, info, cell2, table)
@@ -271,6 +316,24 @@ def _self_test():
            "to bin" in probs and "down" in probs, json.dumps(probs)[:120])
     # a sideways move too low is caught
     steps, info = sequence(ruler, g, [ruler, mug], cell, table, tcp, low_start, X)
+    cl = next(s for s in steps if s["step"] == "close")["gripper"]
+    check_("ruler: close to 100 % (closed), force 50 %; banana force 30 %",
+           cl["pos_pct"] == 100 and cl["force_pct"] == 50 and
+           next(s for s in sequence(banana, gb, [banana, mug], cell, table, tcp, low_start, X)[0]
+                if s["step"] == "close")["gripper"]["force_pct"] == 30, cl)
+    # tall bin walls: lifted straight up until the hanging ruler clears them, then level
+    cell_w = load_cell()
+    cell_w["bins"]["D"] = cell["bins"]["D"]
+    cell_w["bin_wall_top_mm"] = 150.0
+    st, inf = sequence(ruler, g, [ruler, mug], cell_w, table, tcp, low_start, X)
+    lift, tb = (next(s for s in st if s["step"] == n) for n in ("lift", "to bin"))
+    check_("bin walls 150 mm: lift to walls + 40 + hang, level to the bin",
+           abs(lift["tip_z"] - (table + 150 + 40 + 17)) < 1e-9 and lift["tip_z"] == tb["tip_z"]
+           and check(st, inf, cell_w, table), lift["tip_z"])
+    cell_w["bin_wall_top_mm"] = None
+    st, inf = sequence(ruler, g, [ruler, mug], cell_w, table, tcp, low_start, X)
+    check_("bin wall height unknown -> not ok", not check(st, inf, cell_w, table),
+           next(s for s in st if s["step"] == "to bin")["problems"])
     above = next(s for s in steps if s["step"] == "above")
     above["tip_z"] -= 80
     check_("sideways move too low -> flagged", not check(steps, info, cell, table),

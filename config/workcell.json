@@ -1,12 +1,55 @@
 {
-  "_doc": "Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down).",
+  "_doc": "Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down). Box widened 2026-12-14 (user approved) to cover the bins at y ~-500; bin walls 150 mm above the table (bins stand on the table).",
   "look_camera_height_mm": 333.0,
   "clearance_mm": 40.0,
-  "extra_hang_mm": {"banana": 180.0},
-  "speed_pct": {"travel": 20.0, "approach": 10.0, "grasp": 5.0, "lift": 10.0, "bin": 10.0},
+  "extra_hang_mm": {
+    "banana": 180.0
+  },
+  "speed_pct": {
+    "travel": 20.0,
+    "approach": 10.0,
+    "grasp": 5.0,
+    "lift": 10.0,
+    "bin": 10.0
+  },
   "max_speed_pct": 30.0,
-  "workspace": {"x_mm": [-750.0, -100.0], "y_mm": [-450.0, 450.0], "flange_z_mm": [120.0, 600.0]},
+  "workspace": {
+    "x_mm": [-750.0, -50.0],
+    "y_mm": [-560.0, 450.0],
+    "flange_z_mm": [120.0, 600.0]
+  },
   "min_tip_above_table_mm": 5.0,
-  "home": null,
-  "bins": {"A": null, "B": null, "C": null, "D": null}
+  "bin_wall_top_mm": 150.0,
+  "home": {
+    "flange": [-309.8, -92.8, 358.8, -179.4, 1.2, 44.6],
+    "taught": "2026-12-14"
+  },
+  "gripper": {
+    "_doc": "Jodell gripper number 3 on the controller. 0 % = OPEN (40 mm), 100 % = CLOSED (as on a Robotiq gripper; 2026-12-14). Done flag 3 = at the position, nothing held; 2 = stopped on an object while closing.",
+    "index": 3,
+    "open_pct": 0,
+    "close_pct": 100,
+    "speed_pct": 50,
+    "force_pct": {"default": 50, "banana": 30},
+    "max_time_ms": 3000,
+    "holding_flag": 2
+  },
+  "bins": {
+    "A": {
+      "flange": [-87.4, -509.9, 306.6, -179.3, 1.3, 115.3],
+      "taught": "2026-12-14"
+    },
+    "B": {
+      "flange": [-215.1, -513.5, 319.5, -179.4, 1.3, 103.1],
+      "taught": "2026-12-14"
+    },
+    "C": {
+      "flange": [-329.4, -497.8, 311.2, -179.2, 1.4, 93.1],
+      "taught": "2026-12-14"
+    },
+    "D": {
+      "flange": [-433.1, -498.5, 322.1, -176.7, 3.8, 86.7],
+      "taught": "2026-12-14"
+    }
+  }
 }

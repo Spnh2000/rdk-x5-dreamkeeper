@@ -1,11 +1,22 @@
-# FR5 arm bridge (dry run)
+# FR5 arm bridge: plans, checks and the first picks
 
-`ros/fr5_bridge_node.py` turns the sorter's next object into the steps of
-one pick-and-place, checks them and publishes them on `/fr5_bridge/plan`.
-**Nothing is sent to the arm.** The file has no motion, gripper, mode,
-enable, error-reset or configuration call. It asks the controller only to
-compute, through `ReadOnlyController`, which refuses every method that is
-not on its read-only list before anything goes out:
+Two parts:
+
+- `ros/fr5_bridge_node.py` (runs with the pipeline) turns the sorter's next
+  object into the steps of one pick-and-place, checks them and publishes them
+  on `/fr5_bridge/plan`. **It sends nothing to the arm.**
+- `scripts/pick_run.py` executes one checked plan, step by step, with a
+  watchdog. Without `--move` it only shows what it would send.
+
+Neither changes the mode, enables the arm, resets errors or changes a
+setting. Motion is run only with an operator at the emergency stop.
+
+## The bridge (read-only)
+
+The bridge file has no motion, gripper, mode, enable, error-reset or
+configuration call. It asks the controller only to compute, through
+`ReadOnlyController`, which refuses every method that is not on its
+read-only list before anything goes out:
 
 | allowed | used for |
 |---|---|
@@ -17,6 +28,12 @@ not on its read-only list before anything goes out:
 Checked on the board: `MoveL` through the wrapper raises `PermissionError`
 and is never sent.
 
+A plan is made when the arm rests and the sorter's next object has a grasp,
+once per object and rest. `/fr5_bridge/lock` (`{"class"}` or
+`{"class", "x", "y"}`) makes it plan for one object instead, so a pick keeps
+its object when the view changes. The bridge rereads `config/workcell.json`
+when the file changes.
+
 ## Steps
 
 The steps come from `scripts/pick_plan.py`; the flange points straight down
@@ -26,134 +43,219 @@ The steps come from `scripts/pick_plan.py`; the flange points straight down
 |---|---|---|
 | rise | straight up to travel height, if the arm starts lower | 20 % |
 | look | camera straight above the object, 333 mm above the table (the calibrated height) | 20 % |
-| replan | wait until the arm rests and the sorter has planned the same object again from the closer view | |
-| open | gripper open 40 mm | |
+| replan | wait until the arm rests and the bridge has planned the same object again from the closer view | |
+| open | gripper open (0 %) | |
 | above | fingertips over the grasp point, at travel height, wrist at the grasp's rz | 20 % |
 | down | straight down to the grasp point | 5 % |
-| close | gripper close | |
-| lift | straight up to carry height | 10 % |
-| to bin | sideways to the bin at carry height | 20 % |
+| close | gripper close (100 %), force 50 % (banana 30 %) | |
+| lift | straight up until the carried object clears the others and the bin walls | 10 % |
+| to bin | level to the bin | 20 % |
 | lower | straight down to the taught release pose | 10 % |
 | release | gripper open | |
-| up | straight up to carry height | 10 % |
-| home | taught home pose (or the starting view) | 20 % |
+| up | straight up again | 10 % |
+| home | taught home pose | 20 % |
 
-Speeds are percent of the FR5's top speed: 100 % is about 480 mm/s
-(measured in the first motion test), so 20 % is about 96 mm/s and the
-collaborative limit of 250 mm/s is about 50 %. The work cell caps every
-step at 30 %.
+**Speeds** are percent of the FR5's top speed: 100 % is about 480 mm/s at
+global speed 100 % (first motion test: 5 % gave 24 mm/s). The pendant's
+global speed for automatic mode scales every move: on 2026-12-14 it was
+10 %, later 5 %, so a 20 % move ran at about 10 mm/s and the 5 % "down"
+move at about 2.5 mm/s. The work cell caps every step at 30 %.
 
 The look step is there because plans from far up are a few mm off: in the
 gripper check the ruler's centre line, planned with the flange at 411 mm
 and the ruler 240 mm off to the side, was 3.7 mm off. From the look pose the
 object is in the middle of the image, at the height the camera was
-calibrated at (0.46 mm mean error).
+calibrated at (0.46 mm mean error). In the first pick the grasp moved 1.5 to
+2.8 mm between the plan from home and the plan from the look pose.
 
 **Heights.** Sideways moves happen only at two heights:
 - travel height (empty gripper): the fingertips clear the tallest object in
   view by 40 mm;
 - carry height: the carried object hangs below the fingertips by its grasp
-  depth above the table and clears every other object by 40 mm. A banana
-  held at the stalk may swing down, so it gets 180 mm more.
+  depth above the table and clears every other object, and the bin walls
+  (150 mm, the bins stand on the table), by 40 mm. A banana held at the
+  stalk may swing down, so it gets 180 mm more. The arm lifts straight up
+  to that height first, so the move to the bin is level.
 
 Straight-down moves only enter the column the grasp planner already checked
 for fingers, gripper body and camera.
 
 ## Checks
 
-Before anything could move, every step has to pass:
+Every step has to pass:
 
 - **Work cell** (`config/workcell.json`): flange inside the box
-  x -750..-100, y -450..450, z 120..600 mm. The fingertips stay at least
+  x -750..-50, y -560..450, z 120..600 mm (widened on 2026-12-14, with the
+  operator's approval, to cover the bins). The fingertips stay at least
   5 mm above the table, and no step is faster than 30 %.
 - **Heights**: every sideways move at travel or carry height (see above).
-- **Bins**: the object's bin is taught; untaught means not ok.
+- **Bins**: the object's bin is taught and the bin wall height is set.
 - **IK, with the controller** (read-only calls). Every MoveL is sampled
   every 20 mm or 5°. Each sample needs a solution next to the previous one
   (`GetInverseKinRef`), at least 3° inside the joint soft limits. No joint
   may jump more than 15° between samples (that would be a wrist flip), and
-  |J5| must be at least 5° (wrist singularity).
+  |J5| must be at least 5° (wrist singularity). The last sample's joints
+  (full precision) go into the MoveL.
 - **Frames**: at start, forward kinematics of the current joints must give
   the flange pose the state stream reports, within 1 mm. Otherwise the IK
   check is switched off, and so is any tool with a non-zero offset (the IK
   must be the flange's).
 
-Joint soft limits read from the controller: J1 ±175°, J2 -265..85°,
+Read from the controller: joint soft limits J1 ±175°, J2 -265..85°,
 J3 ±160°, J4 -265..85°, J5 ±175°, J6 ±175°. Forward kinematics of the
-current joints matched the reported flange pose to 0.002 mm, and inverse
-kinematics of that pose gave the same joints back. The read-only calls
-answer even while the controller shows an error.
+current joints matched the reported flange pose to 0.002 mm. Tool 0/1 and
+work object 0/1 have zero offsets, and the controller's TCP pose equals the
+flange pose; the work-object offset in the state stream
+(100, 200, 300, 10°, 20°, 30°) is not real.
 
-## Dry run, 2026-12-14
+## The work cell
 
-The six grasps the sorter planned live on 2026-12-11 (see sorter-node.md,
-Grasp plans) went through steps, checks and the controller's IK, starting
-from the arm's pose that day. The bins were made up for this test, at
-(-200, ±300) and (-550, ±300) mm with the flange at 250 mm:
+Taught 2026-12-14 with `scripts/teach_pose.py` (the operator jogs the arm,
+flange pointing down; the script only reads):
 
-| object | checks | IK samples | min \|J5\| | joint-limit margin | largest joint step | carry height (fingertips) |
-|---|---|---|---|---|---|---|
-| dark mug #1 | pass | 68 | 90° | 24° | 7.2° | 154 mm |
-| dark mug #4 | pass | 66 | 90° | 7° | 7.2° | 154 mm |
-| Raspberry Pi case | pass | 78 | 90° | 20° | 6.3° | 147 mm |
-| RDK X5 case | pass | 79 | 90° | 13° | 6.7° | 154 mm |
-| ruler | pass | 81 | 90° | 23° | 3.9° | 121 mm |
-| banana | pass | 100 | 90° | 15° | 4.8° | 299 mm |
-
-The ruler's plan as the node logs it (flange pose, fingertip height, speed,
-IK):
-
-```
-plan for ruler #8 -> bin D (DRY RUN, nothing sent): all checks pass
- 1 look     MoveL x  -249.2 y   144.8 z  361.7 rz   18.4 | tips  233.1 | 20 % | IK ok, J5 90, step 3 deg, limit margin 31 deg
- 2 replan   wait   arm at rest; the sorter plans the same object again (same class, within 30 mm); the steps below use that plan
- 3 open     gripper open 40 mm
- 4 above    MoveL x  -357.6 y   192.8 z  232.9 rz   18.4 | tips  104.3 | 20 % | IK ok, J5 90, step 4 deg, limit margin 28 deg
- 5 down     MoveL x  -357.6 y   192.8 z  139.9 rz   18.4 | tips   11.3 |  5 % | IK ok, J5 90, step 4 deg, limit margin 23 deg
- 6 close    gripper close on the ruler
- 7 lift     MoveL x  -357.6 y   192.8 z  249.9 rz   18.4 | tips  121.3 | 10 % | IK ok, J5 90, step 4 deg, limit margin 24 deg
- 8 to bin   MoveL x  -550.0 y   300.0 z  249.9 rz   18.4 | tips  121.3 | 20 % | IK ok, J5 90, step 3 deg, limit margin 33 deg
- 9 release  gripper open 40 mm
-10 home     MoveL x  -313.0 y   -98.1 z  424.7 rz  125.2 | tips  296.1 | 20 % | IK ok, J5 90, step 4 deg, limit margin 41 deg
-```
-
-The IK check takes about 0.7 s per plan (about 80 XML-RPC calls).
-
-## Teach the poses
-
-The operator jogs the arm with the pendant, flange pointing down, and lets it
-rest; `scripts/teach_pose.py` writes the pose to `config/workcell.json`. It
-only reads, and needs the arm state, so the pipeline must be running:
+| pose | flange x, y, z (mm) | rz | fingertips above the table |
+|---|---|---|---|
+| home | -309.8, -92.8, 358.8 | 44.6° | 236 mm |
+| bin A (cups) | -87.4, -509.9, 306.6 | 115.3° | 184 mm |
+| bin B (banana) | -215.1, -513.5, 319.5 | 103.1° | 197 mm |
+| bin C (cases) | -329.4, -497.8, 311.2 | 93.1° | 188 mm |
+| bin D (ruler) | -433.1, -498.5, 322.1 | 86.7° | 199 mm |
 
 ```bash
-python3 scripts/teach_pose.py home     # the view the sorter starts from
-python3 scripts/teach_pose.py bin_A    # fingertips over bin A where the object is let go
+python3 scripts/teach_pose.py bin_A --date 2026-12-14
 python3 scripts/teach_pose.py --show home
 ```
 
-## Run
+The board has no clock sync (its clock says 2000), so the date is given by
+hand.
 
-The bridge starts with the pipeline (`bridge:=true` by default):
+## The gripper
+
+The Jodell gripper is driven by the controller, as gripper number 3
+(`GetGripperConfig`; the same number as in the first gripper test). The
+state stream now carries its position, done flag, fault and active bits
+(`/fr5/state` "gripper").
+
+- **0 % = open (40 mm), 100 % = closed**, as on a Robotiq gripper. This was
+  first read the wrong way round (see the log below).
+- Done flag after a move: 3 = at the position with nothing between the
+  fingers, 2 = stopped on an object while closing.
+- Right after a command the position reads 0 % for a moment.
+- While idle the fault flag sometimes flickers to 1 (RS485 timeout) for a
+  few seconds.
+- `MoveGripper` must get `rotNum` as a double: the controller rejects an
+  int.
+
+## Running a pick
 
 ```bash
-FR5_IP=<controller ip> ros2 launch ~/dreamkeeper/ros/sorter.launch.py
-ros2 topic echo /fr5_bridge/plan --once --full-length
+FR5_IP=<ip> python3 scripts/pick_run.py --cls rdkx5_case               # show only
+FR5_IP=<ip> python3 scripts/pick_run.py --cls rdkx5_case --move \
+    --pause-after look,down,lift      # waits for ~/pick_go after those steps
+FR5_IP=<ip> python3 scripts/pick_run.py --home [--move]                # to home only
+FR5_IP=<ip> python3 scripts/pick_run.py --up 80 [--move]               # straight up only
 ```
 
-It plans when the arm rests and the sorter's next object has a grasp, once
-per object and rest. It needs `FR5_IP` for the IK check; without it the plan
-is marked "no IK check" and is not ok. While the arm shows an error, the
-sorter gives no positions, so there is nothing to plan.
+**Before it moves**, every one of these must hold, or it refuses:
+- automatic mode, enabled, no error, e-stop or safety stop
+- arm at rest
+- tool and work object with zero offsets
+- gripper 3 active, no fault
+- a bridge plan that passed every check and was made at this rest
+- the plan is for the class asked for
+- the plan's gripper values are open 0 % and close 100 %
 
-Tests: `python3 scripts/pick_plan.py` covers the look pose on the camera
-axis, the rise from a low start, travel and carry heights, an untaught bin,
-a bin outside the box, a too-fast step and a sideways move too low.
+**Each MoveL** is one blocking XML-RPC call (tool and work object the active
+ones, no blending). While it runs, a watchdog reading `/fr5/state` calls
+`StopMotion` over its own connection when any of these happen:
+- an error, e-stop or safety stop
+- the state is stale for 0.5 s
+- the tool is 1.5x faster than planned (scaled by the global speed) plus
+  10 mm/s
+- the flange is 15 mm off the straight line
+- the fingertips come within 3 mm of the table
+- there is no progress for 4 s, or the move takes too long
+
+After it, the flange must be within 2 mm of the target, at rest.
+
+**Gripper steps** run only without a gripper fault. The script waits for the
+done flag to show motion and then a final value:
+- after "open" the fingers must read open
+- "down" is refused unless they still do
+- after "close", fingers that stopped short of closed (or done flag 2) mean
+  holding; fully closed means missed, and the script opens, goes back up
+  and stops
+
+**At "replan"** it waits for the bridge's new plan from this rest, for the
+locked object, and goes on with that plan.
+
+**Any stop** calls StopMotion and leaves the gripper as it is, so a held
+object is not dropped.
+
+## Log, 2026-12-14
+
+Global speed in automatic mode 10 %, then 5 %. Operator at the e-stop;
+every motion was started only after the operator's go.
+
+1. **Bin D to home** (one MoveL, 426 mm). Stopped halfway by the script's
+   own time limit, which assumed global speed 100 %; the arm stood on the
+   straight line, no error. The time limit now uses the global speed, and
+   the rest of the move arrived exactly at home (203 mm, 22 s, peak 11 mm/s).
+2. **First pick, RDK X5 case.**
+   - The look move went fine (169 mm, 20 s); the grasp moved 2.8 mm with
+     the closer view.
+   - The first gripper call was rejected (`rotNum` sent as an int). No
+     motion; the script now treats any unexpected error as a stop.
+   - On resuming, "open" sent 100 %, which on this gripper is closed: the
+     scale had been read the wrong way round. The fingers stayed closed, the
+     script took a 0 % reading right after the command as "open", and the
+     arm went down onto the case. The move completed without an error. The
+     operator saw it; the run was ended, and the arm was moved straight up
+     80 mm. The case had been pushed 78 mm and turned about 105°, still
+     standing.
+   - Fixes:
+     - the scale is now open 0 % / close 100 %, in `config/workcell.json`
+       and checked by `pick_run.py`
+     - the gripper wait no longer trusts the first reading
+     - "open" must read open
+     - "down" is refused unless the gripper reads open
+3. **Second pick, the same case from its new place** (fresh look, plan and
+   checks), with pauses after look, down and lift:
+
+| step | result |
+|---|---|
+| look | 185 mm in 22.9 s, peak 10 mm/s |
+| replan | grasp 1.5 mm from the plan made at the start position |
+| open | 0 % (open), done flag 3, 1.8 s |
+| above | 160 mm in 18.1 s |
+| down | 80 mm in 32.6 s, peak 3 mm/s |
+| close | stopped at 44 % with done flag 2 (holding): 22.4 mm between the fingers, the case is 20.7-22 mm |
+| lift | 190 mm in 39.1 s |
+| to bin | 486 mm in 50.7 s to bin C |
+| lower, release, up | 52 mm down, open to 1 % (done flag 3), 52 mm up |
+| home | 405 mm in 42.7 s |
+
+About 4 minutes of motion at global speed 5 %, no error. The case went into
+bin C.
+
+## Dry run before the first motion
+
+The six grasps the sorter planned live on 2026-12-11 went through steps,
+checks and the controller's IK, from home with the taught bins and the
+150 mm walls: all pass; |J5| 90°, at least 7° from the joint limits, no
+joint step over 8.3° between samples; the banana is carried at 379 mm
+(fingertips), the others at 201 to 234 mm.
+
+Tests: `python3 scripts/pick_plan.py` covers:
+- the look pose on the camera axis and the rise from a low start
+- travel and carry heights, and lifting over the bin walls
+- an untaught bin, an unknown wall height and a bin outside the box
+- a too-fast step and a sideways move too low
+- the gripper values
 
 ## Not done yet
 
-- Teach home and bins A-D.
-- Decide how the bridge drives the Jodell gripper.
-- Execution: the same steps sent to the controller one at a time, each only
-  after its checks pass, with the arm stopped at any check failure, error or
-  lost state. It will be added only after this dry run has been reviewed,
-  run first at low speed, with an explicit go and someone at the e-stop.
+- Picks of the other classes (mug, Pi case, ruler, banana) and a pick at a
+  higher global speed for the video.
+- A sorting loop: pick_run handles one object; the next object needs a new
+  run from home.

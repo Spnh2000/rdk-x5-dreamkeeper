@@ -18,13 +18,18 @@ no motion, gripper, mode, enable, error-reset or configuration command.
 State stream: the SDK by default asks the controller for 73 fields every 8 ms
 and decodes each packet in Python, which took a full A55 core. Before
 connecting, the node asks (SDK SetRobotRealtimeStateConfig, the stream
-subscription of this client, not a robot setting) for the 17 fields it uses
+subscription of this client, not a robot setting) for the 23 fields it uses
 every stream_period_ms (40). The controller serves the stream to one client
 at a time: while this node runs, other tools (capture_calib.py,
 fr5_read_state.py) get no live state.
 
 Also in /fr5/state: emergency_stop, safety_stop [SI0, SI1], robot_mode and
-enabled, for the safety supervisor.
+enabled, for the safety supervisor; gripper (the gripper the controller drives):
+position_pct (0-100), motion_done (0 moving, 1 done, 2 done and holding an
+object), fault (0 none, 1 RS485 timeout, 2 command error, 3 object dropped),
+active; speed_scale {auto, manual}: the pendant's global speed as a fraction
+(0.1 = 10 %), which scales every move's speed (2026-12-14: auto 0.1, so a
+20 % MoveL ran at about 10 mm/s).
 
 The SDK's stream can stop updating after a controller alarm (seen during the
 camera calibration: a fresh connection showed the error cleared, the old one
@@ -62,7 +67,9 @@ XMLRPC_PORT = 20003     # controller port checked before connecting
 STREAM_STATES = ("MainCode", "SubCode", "RobotMode", "JointCurPos", "ToolCurPos", "FlangeCurPos",
                  "ActualTCPCmpSpeed", "Tool", "User", "EmergencyStop", "MotionDone",
                  "SafetyStop0State", "SafetyStop1State", "RbtEnableState", "RobotTime",
-                 "ToolCoord", "WobjCoord")
+                 "ToolCoord", "WobjCoord",
+                 "GripperPosition", "GripperMotiondone", "GripperFault", "GripperActive",
+                 "SpeedScaleAuto", "SpeedScaleManual")
 # The reported TCP speed is noisy while the arm stands still (30 s at rest,
 # 2026-12-11: median 0.22, max 0.77 mm/s, while the flange pose stayed within
 # 0.005 mm); 0.5 mm/s made "still" drop ~once a second. Slow drift is caught by
@@ -166,7 +173,12 @@ class Fr5State(Node):
                   "fresh": fresh, "stamp_ns": stamp.nanoseconds,
                   "emergency_stop": int(pkg.EmergencyStop),
                   "safety_stop": [int(pkg.safety_stop0_state), int(pkg.safety_stop1_state)],
-                  "robot_mode": int(pkg.robot_mode), "enabled": int(pkg.rbtEnableState)})
+                  "robot_mode": int(pkg.robot_mode), "enabled": int(pkg.rbtEnableState),
+                  "gripper": {"position_pct": int(pkg.gripper_position),
+                              "motion_done": int(pkg.gripper_motiondone),
+                              "fault": int(pkg.gripper_fault), "active": int(pkg.gripper_active)},
+                  "speed_scale": {"auto": round(float(pkg.speedScaleAuto), 3),
+                                  "manual": round(float(pkg.speedScaleManual), 3)}})
         s.pop("time", None)
         self.pub_state.publish(String(data=json.dumps(s)))
 

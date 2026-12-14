@@ -20,6 +20,7 @@ import datetime
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -29,6 +30,14 @@ from std_msgs.msg import String
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAMES = ("home", "bin_A", "bin_B", "bin_C", "bin_D")
+
+
+def dump(cell):
+    """JSON with 2-space indent, number lists on one line."""
+    text = json.dumps(cell, indent=2)
+    return re.sub(r"\[\s+([-0-9., \n]*?)\s+\]",
+                  lambda m: "[" + ", ".join(x.strip() for x in m.group(1).split(",")) + "]",
+                  text) + "\n"
 
 
 def circ_mean(deg):
@@ -76,15 +85,16 @@ class Teach(Node):
         if os.path.exists(args.workcell):
             with open(args.workcell) as f:
                 cell = json.load(f)
+        today = datetime.date.today()
         entry = {"flange": [round(v, 1) for v in pose],
-                 "taught": datetime.date.today().isoformat()}
+                 # the board has no clock sync: no date when its clock is clearly wrong
+                 "taught": today.isoformat() if today.year >= 2025 else args.date}
         if args.name == "home":
             cell["home"] = entry
         else:
             cell.setdefault("bins", {})[args.name[-1]] = entry
         with open(args.workcell, "w") as f:
-            json.dump(cell, f, indent=2)
-            f.write("\n")
+            f.write(dump(cell))
         print("saved %s in %s" % (args.name, args.workcell))
 
 
@@ -96,6 +106,7 @@ def main():
     ap.add_argument("--tcp", type=float, default=128.6, help="flange face to fingertips, mm")
     ap.add_argument("--table-z", type=float, default=-5.7)
     ap.add_argument("--timeout", type=float, default=300.0)
+    ap.add_argument("--date", help="date to store when the board's clock is wrong (YYYY-MM-DD)")
     ap.add_argument("--show", action="store_true", help="print the workcell file and exit")
     args = ap.parse_args()
     if args.show:

@@ -482,6 +482,5 @@ CPU with the arm state, positions and grasps (6 objects, 1080p): camera node
 - Finger width (20 mm) and the camera's size are assumed. Plan grasps from
   a closer view straight above the object (the high view was 3.7 mm off
   across the ruler).
-- Arm bridge: the dry run (steps, checks, IK with the controller) is in
-  [arm-bridge.md](arm-bridge.md). Arm motion will be added only after that
-  dry run has been reviewed, with an explicit go and someone at the e-stop.
+- Arm bridge and picks: see [arm-bridge.md](arm-bridge.md) (first
+  pick-and-place on 2026-12-14: the RDK X5 case into bin C).
