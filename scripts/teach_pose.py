@@ -10,6 +10,10 @@ the workcell file:
   bin_A .. bin_D
            fingertips over the bin where the object is let go (the bridge
            comes in at carry height and goes straight down to this pose)
+  view_2, view_3
+           more views the sorting loop looks from when nothing pickable is
+           left in the home view (e.g. over the part of the table at the edge
+           of the home view)
 
     source /opt/tros/humble/setup.bash
     python3 teach_pose.py bin_A        # while sorter.launch.py runs (arm state)
@@ -29,7 +33,7 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-NAMES = ("home", "bin_A", "bin_B", "bin_C", "bin_D")
+NAMES = ("home", "bin_A", "bin_B", "bin_C", "bin_D", "view_2", "view_3")
 
 
 def dump(cell):
@@ -85,12 +89,25 @@ class Teach(Node):
         if os.path.exists(args.workcell):
             with open(args.workcell) as f:
                 cell = json.load(f)
+        if args.name.startswith("view_"):
+            # a view must show something new: not (nearly) home or another view
+            # (2026-12-14: a "view 2" was recorded with the arm still at home)
+            others = [("home", (cell.get("home") or {}).get("flange"))] + [
+                ("view_" + k, (v or {}).get("flange")) for k, v in (cell.get("views") or {}).items()
+                if "view_" + k != args.name]
+            for n, f in others:
+                if f and math.dist(f[:3], pose[:3]) < 20.0:
+                    print("NOT SAVED: this is %.0f mm from %s; jog the arm to the new view first"
+                          % (math.dist(f[:3], pose[:3]), n))
+                    return
         today = datetime.date.today()
         entry = {"flange": [round(v, 1) for v in pose],
                  # the board has no clock sync: no date when its clock is clearly wrong
                  "taught": today.isoformat() if today.year >= 2025 else args.date}
         if args.name == "home":
             cell["home"] = entry
+        elif args.name.startswith("view_"):
+            cell.setdefault("views", {})[args.name[-1]] = entry
         else:
             cell.setdefault("bins", {})[args.name[-1]] = entry
         with open(args.workcell, "w") as f:

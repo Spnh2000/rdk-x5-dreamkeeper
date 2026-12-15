@@ -305,8 +305,16 @@ class Bridge(Node):
         nxt = self.locked_object(st) if self.lock else st.get("next")
         if not nxt or not nxt.get("grasp") or not nxt.get("base_mm"):
             if self.lock:
-                self.get_logger().warning("locked object (%s) has no grasp in this view"
-                                          % self.lock, throttle_duration_sec=5.0)
+                # what the sorter sees near the lock, and why it is not graspable
+                near = ["%s #%s at x %.0f y %.0f: %s" % (
+                    o.get("class"), o.get("id"), o["base_mm"]["x"], o["base_mm"]["y"],
+                    ", ".join(o.get("why_not") or []) or "graspable")
+                    for o in st.get("objects", []) if o.get("base_mm") and "x" in self.lock
+                    and math.hypot(o["base_mm"]["x"] - self.lock["x"],
+                                   o["base_mm"]["y"] - self.lock["y"]) < 80.0]
+                self.get_logger().warning("locked object (%s) has no grasp in this view; "
+                                          "near it: %s" % (self.lock, "; ".join(near) or "none"),
+                                          throttle_duration_sec=5.0)
             return
         # the sorter measures an object's height once it has a second view, a moment
         # after the arm comes to rest: wait for it up to HEIGHT_WAIT_S, plan again
@@ -354,7 +362,10 @@ class Bridge(Node):
                                      and it checked the camera stays clear)
           to bin, lower, up, home    the object turned 180 deg at the bin (flat or
                                      on the diagonal: either way fits; for "home" it
-                                     leaves the wrist nearer the home pose's turn)
+                                     leaves the wrist nearer the home pose's turn);
+                                     also when a check (work-cell box) fails there;
+                                     still refused: the other wrist turn for the
+                                     whole pick (and the bin turn again)
           tilt / untilt              the hanging end's direction (TILT_OFFSETS)
         Returns (steps, info, checks ok, IK ok, variants tried)."""
         ready = self.controller_ready()
@@ -370,10 +381,20 @@ class Bridge(Node):
                                            tilt_dir_offset=v["tilt"], side_dir_offset=v["side"],
                                            bin_turn=bin_turn, look_turn=v["look_turn"])
             ok = self.pp.check(steps, info, self.cell, table_z)
+            # a failed check at the bin (e.g. a mug held by its handle, centred over a
+            # bin near the work-cell box's edge, puts the fingertips outside the box):
+            # the object turned 180 deg there first
+            bad_check = next((s_["step"] for s_ in steps if s_.get("problems")), "")
+            if not ok and bad_check in ("to bin", "lower", "up") and not bin_turn and \
+                    (info.get("placement") or {}).get("mode") in ("flat", "diagonal", "drop"):
+                bin_turn = 180.0
+                continue
             if not ready:
                 return steps, info, ok, None, tried
             ik = self.ik_check(steps, start, a["joints_deg"])
-            if ik:
+            if ik and ok:
+                return steps, info, ok, ik, tried
+            if ik:                                  # checks failed elsewhere: no variant
                 return steps, info, ok, ik, tried
             bad = next((s_["step"] for s_ in steps if (s_.get("ik") or {}).get("problems")), "")
             if bad == "side view" and side_i + 1 < len(SIDE_OFFSETS):
@@ -387,8 +408,16 @@ class Bridge(Node):
                              flange=grasp["flange"][:5] + [rz2] if grasp.get("flange") else None)
                 flipped, side_i, look_i = True, 0, 0
             elif bad in ("to bin", "lower", "up", "home") and not bin_turn and \
-                    (info.get("placement") or {}).get("mode") in ("flat", "diagonal"):
+                    (info.get("placement") or {}).get("mode") in ("flat", "diagonal", "drop"):
                 bin_turn = 180.0
+            elif bad in ("to bin", "lower", "up", "home") and not flipped and \
+                    grasp.get("rz_alt") is not None:
+                # still refused with the object turned at the bin: the other wrist turn
+                # for the whole pick, then the bin turn again if needed
+                rz2 = grasp["rz_alt"]
+                grasp = dict(grasp, rz_deg=rz2, rz_alt=grasp["rz_deg"],
+                             flange=grasp["flange"][:5] + [rz2] if grasp.get("flange") else None)
+                flipped, side_i, look_i, bin_turn = True, 0, 0, 0.0
             elif bad.startswith(("tilt", "untilt")) and tilt_i + 1 < len(TILT_OFFSETS):
                 tilt_i += 1
             else:

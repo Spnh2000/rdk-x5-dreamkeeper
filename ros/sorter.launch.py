@@ -15,6 +15,8 @@
 #              /fr5/joint_states
 #   sorter     (tracks, bins, positions on the table with config/ calibration, next object)
 #              -> /sorter/objects, /sorter/status (JSON)
+#   voice      (voice:=true): USB microphone -> Vosk, command words only (CPU, offline)
+#              -> /voice/command
 #   fr5_bridge (DRY RUN, bridge:=true) -> /fr5_bridge/plan (JSON): pick-and-place steps for the
 #              next object, checked (work cell, heights, speeds; IK with the controller)
 # A dry run: no node here sends anything to the arm; fr5_state only reads it, fr5_bridge only
@@ -56,12 +58,21 @@ def generate_launch_description():
         DeclareLaunchArgument("max_width_mm", default_value="rpi_case:45,rdkx5_case:45,ruler:28",
                               description="widest footprint (mm) per class that still means "
                               "standing / lying the graspable way"),
+        DeclareLaunchArgument("enhance", default_value="false",
+                              description="camera: stretch brightness and boost colour of "
+                              "the model's picture (for flat, glary light)"),
         DeclareLaunchArgument("bridge", default_value="true",
                               description="arm bridge, DRY RUN: plans and checks the "
                               "pick-and-place steps, sends nothing to the arm"),
+        DeclareLaunchArgument("voice", default_value="false",
+                              description="voice commands: USB microphone, Vosk with the words of "
+                              "config/voice.json -> /voice/command"),
+        DeclareLaunchArgument("mic", default_value="plughw:CARD=Device,DEV=0",
+                              description="ALSA capture device of the microphone"),
 
         _node("imx708_cam_node.py", ("width", arg("width")), ("height", arg("height")),
-              ("topic", "/image_raw"), ("yolo_topic", "/image_yolo"), ("yolo_size", "640")),
+              ("topic", "/image_raw"), ("yolo_topic", "/image_yolo"), ("yolo_size", "640"),
+              ("enhance", arg("enhance"))),
         _node("segmenter_node.py", ("model", arg("model")), ("conf", arg("conf")),
               ("camera_width", arg("width")), ("camera_height", arg("height")),
               ("view_port", arg("view_port"))),
@@ -70,4 +81,6 @@ def generate_launch_description():
         _node("sorter_node.py", ("image_width", arg("width")), ("image_height", arg("height")),
               ("heights_mm", arg("heights_mm")), ("max_width_mm", arg("max_width_mm"))),
         _node("fr5_bridge_node.py", condition=IfCondition(arg("bridge"))),
+        _node("voice_node.py", ("mic", arg("mic")), condition=IfCondition(arg("voice")),
+              respawn=True),
     ])

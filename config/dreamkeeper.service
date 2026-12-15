@@ -1,0 +1,22 @@
+# Voice-controlled desk sorter at power-on (scripts/dreamkeeper_boot.sh).
+#   sudo cp config/dreamkeeper.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now dreamkeeper
+#   sudo systemctl disable --now dreamkeeper      # back to starting it by hand
+#   journalctl -u dreamkeeper; ~/dreamkeeper_boot.log, ~/voice_run.log
+[Unit]
+Description=Dream Keeper desk sorter (voice control)
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sunrise
+WorkingDirectory=/home/sunrise/dreamkeeper
+ExecStart=/home/sunrise/dreamkeeper/scripts/dreamkeeper_boot.sh
+KillMode=control-group
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

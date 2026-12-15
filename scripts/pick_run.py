@@ -61,6 +61,7 @@ in the fingers is not dropped), exit code 1.
         # (seen or not), IK with the controller
 """
 import argparse
+import collections
 import json
 import math
 import os
@@ -103,9 +104,15 @@ class Dropped(Stop):
     """The carried object left the gripper; the arm is stopped, the gripper empty."""
 
 
+class Paused(Stop):
+    """Stopped by the voice command "stop": the arm stands, the gripper as it was.
+    plan and index: the plan and the step to carry on with."""
+    plan, index = None, None
+
+
 class Rejected(Stop):
-    """The plan from the closer view did not pass; the arm stands at the look pose,
-    the gripper empty."""
+    """The plan from the closer view did not pass (or did not come); the arm stands
+    at the look pose, the gripper empty."""
 
 
 def proxy(ip, timeout):
@@ -156,6 +163,18 @@ class Runner(Node):
         self.rpc = proxy(ip, 5.0)          # queries, gripper
         self.stop_rpc = proxy(ip, 2.0)     # StopMotion while a MoveL blocks
         self.locked = False
+        self.pause_req, self.voice_q = False, collections.deque()
+        if getattr(args, "voice", False):
+            self.create_subscription(String, "/voice/command", self.on_voice, 10)
+
+    def on_voice(self, msg):
+        c = json.loads(msg.data)
+        if c.get("cmd") == "stop":
+            self.pause_req = True              # the watchdog stops the arm at once
+            self.voice_q.clear()               # words said before "stop" do not resume
+        else:
+            self.voice_q.append(c)
+        self.say("[voice] %s %s (%r)" % (c.get("cmd"), c.get("classes") or "", c.get("text")))
 
     def on_arm(self, msg):
         self.arm, self.arm_t = json.loads(msg.data), time.monotonic()
@@ -347,7 +366,9 @@ class Runner(Node):
             if reason is None and seg_dist(f, start, target) > 15.0:
                 reason = "flange %.0f mm off the straight path" % seg_dist(f, start, target)
             gs = a.get("gripper") or {}
-            dropped = False
+            dropped = pausing = False
+            if reason is None and self.pause_req:
+                reason, pausing = "paused: voice command stop", True
             if reason is None and s.get("carry") and self.args.move and (
                     gs.get("position_pct", 0) >= CLOSE_PCT - 3 or gs.get("fault") == 3):
                 # 2026-12-14: a banana slipped out of the fingers while it was lifted
@@ -366,7 +387,7 @@ class Runner(Node):
             if reason is None and now - t0 > timeout:
                 reason = "move took longer than %.0f s" % timeout
             if reason:
-                self.stop_motion(reason, Dropped if dropped else None)
+                self.stop_motion(reason, Paused if pausing else Dropped if dropped else None)
             if not th.is_alive():
                 if "exc" in result:
                     self.stop_motion("MoveL call failed: %s" % result["exc"])
@@ -397,6 +418,8 @@ class Runner(Node):
         reason = self.safe(self.state())
         if reason:
             raise Stop(reason)
+        if self.pause_req:
+            raise Paused("paused: voice command stop")
         err = self.rpc.MoveGripper(*call)
         if err != 0:
             raise Stop("MoveGripper refused, error %s" % err)
@@ -454,7 +477,9 @@ class Runner(Node):
                          "jaws %.0f deg" % (p["grasp"]["x"], p["grasp"]["y"], p["grasp"]["z"], d,
                                             p["grasp"]["jaw_deg"]))
                 return p
-        raise Stop("no new plan for the object from this view within 15 s")
+        # the object may have left the picture or no longer pass as pickable from
+        # here: the loop tries it again from home (and sets it aside after that)
+        raise Rejected("no new plan for the object from this view within 15 s")
 
     def pause(self, name):
         if not self.args.move or name not in self.args.pause_after:
@@ -986,6 +1011,132 @@ class Runner(Node):
         if input("Type go and Enter to start: ").strip().lower() != "go":
             raise Stop("not started")
 
+    def look_around(self, views, cell, tool, user, skipped):
+        """Home first, then the other views, until one shows something pickable.
+        Returns (candidates, status, rest)."""
+        cands, st, rest = [], None, None
+        for vname, vpose in views:
+            if not self.at_home(cell, vpose):
+                self.say("\n-- to %s" % vname)
+                self.go_home(tool, user, cell, vpose, vname)
+            rest = self.state().get("still_since_ns")
+            st = self.fresh_status(rest, 20.0)
+            if st is None:
+                raise Stop("no settled view from %s within 20 s" % vname)
+            cands = self.eligible(st, skipped)
+            if not cands:                      # look once more after a moment
+                self.spin(3.0)
+                st = self.status or st
+                cands = self.eligible(st, skipped)
+            if cands:
+                break
+            self.say("   nothing pickable from %s" % vname)
+        return cands, st, rest
+
+    def gripper_active(self):
+        g = self.state().get("gripper") or {}
+        return bool((g.get("active", 0) >> (self.args.gripper - 1)) & 1) and g.get("fault") == 0
+
+    def activate_gripper(self):
+        """--activate-gripper (with --move): the gripper is inactive after every
+        power-on. Activates it as the pendant does (reset, then activate); the
+        fingers open and close once while it calibrates. Only the gripper moves."""
+        if self.gripper_active():
+            return True
+        idx = self.args.gripper
+        self.say("gripper %d inactive: activating it (the fingers move)" % idx)
+        err = self.rpc.ActGripper(idx, 0)
+        self.spin(1.0)
+        err = err or self.rpc.ActGripper(idx, 1)
+        if err != 0:
+            self.say("  ActGripper refused, error %s" % err)
+            return False
+        end = time.monotonic() + 15.0
+        while time.monotonic() < end:
+            self.spin(0.2)
+            if self.gripper_active():
+                self.spin(1.0)
+                self.say("  gripper %d active (%s, controller config %s)"
+                         % (idx, self.state()["gripper"], self.rpc.GetGripperConfig()))
+                return True
+        self.say("  gripper %d did not become active: %s" % (idx, self.state()["gripper"]))
+        return False
+
+    def gripper_holding(self):
+        g = self.state().get("gripper") or {}
+        return g.get("motion_done") == 2 and g.get("position_pct", 0) > 3
+
+    def wait_resume(self):
+        """Paused by a voice "stop": waits for "start" or a class word (which also
+        sets the classes for after the current pick)."""
+        self.say("   PAUSED: say \"start\" (or a class word) to carry on")
+        while True:
+            self.spin(0.2)
+            while self.voice_q:
+                c = self.voice_q.popleft()
+                if c.get("cmd") in ("start", "sort"):
+                    if c.get("classes"):
+                        self.args.classes = list(c["classes"])
+                    self.pause_req = False
+                    self.say("   carrying on (classes: %s)" % ", ".join(self.args.classes))
+                    return
+
+    def run_plan(self, plan, tool, user):
+        """execute(), carrying on after a voice pause where it stopped, if the arm
+        was not moved in between."""
+        start = 0
+        while True:
+            try:
+                return self.execute(plan, tool, user, start)
+            except Paused as e:
+                pose = list(self.state()["flange_pose"])
+                self.wait_resume()
+                a = self.state()
+                reason = self.safe(a)
+                if reason:
+                    raise Stop("cannot carry on after the pause: %s" % reason)
+                if math.dist(a["flange_pose"][:3], pose[:3]) > 5.0:
+                    raise Stop("the arm was moved during the pause: not carrying on")
+                plan, start = e.plan, e.index
+                self.say("   carrying on with step %s" % plan["steps"][start]["step"])
+
+    def run_voice(self):
+        """Waits for voice commands (ros/voice_node.py): "start" sorts every class,
+        a class word only those, "stop" pauses. Between runs it waits; a run that
+        stops (not ready, an error, ...) waits for the next command."""
+        activate = self.args.activate_gripper and self.args.move
+        if activate:                           # at boot: as soon as the arm state comes
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 60.0:
+                try:
+                    self.activate_gripper()
+                    break
+                except Stop:                   # arm state not there yet
+                    self.spin(1.0)
+        self.say("voice mode: say start, stop, or a class word (config/voice.json)")
+        while True:
+            self.spin(0.2)
+            if not self.voice_q:
+                continue
+            c = self.voice_q.popleft()
+            if c.get("cmd") not in ("start", "sort") or not c.get("classes"):
+                continue                       # "stop" while idle: nothing to do
+            self.args.classes = list(c["classes"])
+            self.pause_req = False
+            try:
+                if activate:                   # e.g. after an e-stop or a power cut
+                    self.activate_gripper()
+                self.run_loop()
+            except Stop as e:
+                if self.args.move:
+                    try:
+                        self.stop_rpc.StopMotion()
+                    except Exception:
+                        pass
+                self.say("STOPPED: %s\nwaiting for the next command" % e)
+            finally:
+                self.unlock()
+
     def run_loop(self):
         """Picks and sorts every pickable object of --classes, one after another,
         from home, until none is left (see the module text)."""
@@ -1009,7 +1160,10 @@ class Runner(Node):
             return
         if not ok:
             raise Stop("not ready")
-        self.confirm_start()
+        if not self.args.voice:
+            self.confirm_start()
+        if self.gripper_holding():
+            raise Stop("the gripper is holding something: take it out first")
         self.countdown()
         sorted_, skipped, attempts, failures = [], [], {}, []
         second_chance = False
@@ -1018,23 +1172,19 @@ class Runner(Node):
             if v and v.get("flange")]
         t_start = time.monotonic()
         while True:
+            if self.pause_req:
+                self.wait_resume()
+            while self.voice_q:                # "banana" during a pick: bananas next
+                c = self.voice_q.popleft()
+                if c.get("cmd") in ("start", "sort") and c.get("classes"):
+                    self.args.classes = list(c["classes"])
+                    second_chance, skipped = False, []
+                    self.say("   next: %s" % ", ".join(self.args.classes))
             cands = []
-            for vname, vpose in views:         # home first, then the other views
-                if not self.at_home(cell, vpose):
-                    self.say("\n-- to %s" % vname)
-                    self.go_home(tool, user, cell, vpose, vname)
-                rest = self.state().get("still_since_ns")
-                st = self.fresh_status(rest, 20.0)
-                if st is None:
-                    raise Stop("no settled view from %s within 20 s" % vname)
-                cands = self.eligible(st, skipped)
-                if not cands:                  # look once more after a moment
-                    self.spin(3.0)
-                    st = self.status or st
-                    cands = self.eligible(st, skipped)
-                if cands:
-                    break
-                self.say("   nothing pickable from %s" % vname)
+            try:
+                cands, st, rest = self.look_around(views, cell, tool, user, skipped)
+            except Paused:
+                continue
             if not cands and skipped and not second_chance:
                 # things may have moved (a dropped banana, a nudged mug): the set-aside
                 # objects get one more round
@@ -1059,7 +1209,7 @@ class Runner(Node):
                     (s_.get("ik") or {}).get("problems")][:2]
             else:
                 try:
-                    self.execute(plan, tool, user)
+                    self.run_plan(plan, tool, user)
                     sorted_.append("%s -> %s" % (o["class"], o["bin"]))
                     self.say("   sorted (%d so far, %.0f s)" % (len(sorted_),
                                                                 time.monotonic() - t_start))
@@ -1087,6 +1237,8 @@ class Runner(Node):
         self.say("left in view:\n" + self.scene(st_end))
 
     def run(self):
+        if self.args.voice:
+            return self.run_voice()
         if self.args.place_held:
             return self.run_place_held()
         if self.args.loop:
@@ -1118,11 +1270,23 @@ class Runner(Node):
         self.unlock()
         self.say("done")
 
-    def execute(self, plan, tool, user):
-        """Runs a checked plan's steps (replanning at "replan")."""
+    def execute(self, plan, tool, user, start=0):
+        """Runs a checked plan's steps from step start (replanning at "replan").
+        A voice "stop" raises Paused with the plan and the step to carry on with."""
+        steps, i = plan["steps"], start
+        try:
+            return self._execute(plan, tool, user, steps, i)
+        except Paused as e:
+            if e.plan is None:
+                e.plan, e.index = self._cur
+            raise
+
+    def _execute(self, plan, tool, user, steps, i):
         o = plan["object"]
-        steps, i = plan["steps"], 0
         while i < len(steps):
+            self._cur = (plan, i)
+            if self.pause_req:
+                raise Paused("paused: voice command stop")
             s = steps[i]
             self.say("%-8s %s" % (s["step"], s.get("why", "")))
             if s["do"] == "MoveL":
@@ -1155,6 +1319,7 @@ class Runner(Node):
                 if new is not None:
                     plan = self.plan = new
                     steps = new["steps"]
+                    self._cur = (plan, i)
                     i = next(k for k, x in enumerate(steps) if x["step"] == "replan")
             else:
                 raise Stop(s.get("why", "step %s" % s["do"]))
@@ -1171,6 +1336,8 @@ def main():
     ap.add_argument("--move", action="store_true", help="MOVE THE ARM (else show only)")
     ap.add_argument("--place-held", help="the arm stopped carrying an object of this class "
                     "(cup, rpi_case, rdkx5_case): put it into its bin, then home")
+    ap.add_argument("--voice", action="store_true",
+                    help="wait for voice commands (/voice/command): start, stop, class words")
     ap.add_argument("--loop", action="store_true",
                     help="sort every pickable object of --classes, one after another")
     ap.add_argument("--classes", default="cup,rpi_case,rdkx5_case,ruler,banana",
@@ -1193,6 +1360,9 @@ def main():
     ap.add_argument("--workcell", default=os.path.join(os.path.dirname(HERE), "config",
                                                        "workcell.json"))
     ap.add_argument("--gripper", type=int, default=3, help="gripper number on the controller")
+    ap.add_argument("--activate-gripper", action="store_true",
+                    help="voice mode with --move: activate the gripper when it is inactive "
+                    "(after power-on), at the start and before each run")
     ap.add_argument("--max-speed-pct", type=float, default=30.0)
     ap.add_argument("--global-pct", type=float,
                     help="the global speed set on the pendant (percent), when the reported "

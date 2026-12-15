@@ -1,0 +1,18 @@
+{
+  "_doc": "Voice commands (ros/voice_node.py): a word heard by the microphone (Vosk, only these words are recognised) becomes a command on /voice/command. \"start\": sort every known class; \"stop\": stop the arm and pause (the next start or class word carries on); a word with classes: sort only those. Add words here (lower case); several words may map to the same thing. Keep the list short and the words distinct: every word added is one more that a stray sound can be mistaken for.",
+  "words": {
+    "start": {"cmd": "start"},
+    "stop": {"cmd": "stop"},
+    "pause": {"cmd": "stop"},
+    "banana": {"cmd": "sort", "classes": ["banana"]},
+    "bananas": {"cmd": "sort", "classes": ["banana"]},
+    "case": {"cmd": "sort", "classes": ["rpi_case", "rdkx5_case"]},
+    "cases": {"cmd": "sort", "classes": ["rpi_case", "rdkx5_case"]},
+    "cup": {"cmd": "sort", "classes": ["cup"]},
+    "cups": {"cmd": "sort", "classes": ["cup"]},
+    "tool": {"cmd": "sort", "classes": ["ruler"]},
+    "tools": {"cmd": "sort", "classes": ["ruler"]}
+  },
+  "all_classes": ["cup", "rpi_case", "rdkx5_case", "ruler", "banana"],
+  "repeat_ignore_s": 2.0
+}
