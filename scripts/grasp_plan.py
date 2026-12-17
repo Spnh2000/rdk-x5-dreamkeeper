@@ -16,8 +16,10 @@ Rules (input: the object's footprint from camera_model.footprint):
       across the long side, fingertips depth_mm below the top.
   cup  "handle": the handle is the footprint point farthest from the mug
       body's centre (more than handle_min_mm outside the body circle). The
-      jaws close across it (tangential), on its outer bar (handle_in_mm in
-      from its outer edge, several tried), fingertips depth_mm["cup_handle"]
+      jaws close across it (tangential), in the middle of the handle: halfway
+      between the mug body and the handle's outer edge first (operator
+      2026-12-15; before: its outer bar), then places further out or in, every
+      2 mm, at least handle_in_mm from either end; fingertips depth_mm["cup_handle"]
       below the rim: as deep as the gripper body stays above the rim, which
       it partly covers. Both fingers must clear the mug body, and the handle
       must fit between the open fingers. No handle seen: not graspable.
@@ -65,11 +67,17 @@ import numpy as np
 PARAMS = {
     "open_mm": 40.0, "finger_t_mm": 5.0, "finger_w_mm": 20.0, "finger_len_mm": 30.0,
     "body_r_mm": math.hypot(35.0, 50.0) / 2, "margin_mm": 3.0, "cup_wall_mm": 5.0,
-    "handle_keepout_deg": 60.0, "handle_min_mm": 8.0, "handle_in_mm": (5.0, 7.0, 9.0, 11.0),
-    "stem_z_mm": 14.0, "stem_max_mm": 22.0, "stem_tip_mm": 8.0,   # 15 -> 14 (operator)
+    "handle_keepout_deg": 60.0, "handle_min_mm": 8.0, "handle_in_mm": 5.0,
+    "stem_z_mm": 14.0, "stem_max_mm": 22.0, "stem_tip_mm": 4.0,   # 15 -> 14 (operator)
+    # operator 2026-12-15: short stalks too (11 mm seen, 21 needed): the finger pads
+    # may reach this far over the banana's neck, stem_tip_mm 8 -> 4; a stalk of 9 mm
+    "stem_overlap_mm": 8.0,
     # the banana grasp goes this much below the stalk height found above (the stalk
     # is looked for at stem_z_mm; operator 2026-12-14: 2 mm deeper)
-    "stem_down_mm": 2.0,
+    # operator 2026-12-15: deeper again -> fingertips 8 mm above the table, or as low as
+    # the gripper body allows over the banana (8.5 mm for a 35 mm banana); the work
+    # cell's hard floor is min_tip_above_table_mm, 5 mm
+    "stem_down_mm": 6.0,
     "approach_mm": 80.0, "jaw_flange_deg": -45.0, "tcp_len_mm": 128.6,
     # camera centre in the flange frame (calibration; the sorter passes its own), size
     "cam_flange_mm": (-75.8, -75.9, 34.4), "cam_r_mm": 25.0, "cam_below_mm": 10.0,
@@ -239,8 +247,12 @@ def candidates_handle(o, p):
     body = np.stack([cx + r * np.cos(ang), cy + r * np.sin(ang)], 1)
     hu, hv = p["finger_t_mm"] / 2 + p["margin_mm"], p["finger_w_mm"] / 2 + p["margin_mm"]
     z = o["z_top"] - p["depth_mm"]["cup_handle"]
+    # along the handle from the body out: the middle first (operator 2026-12-15)
+    stick = outer - r                             # how far it sticks out of the body
+    backs = np.arange(p["handle_in_mm"], stick - p["handle_in_mm"] + 1e-9, 2.0)
+    backs = sorted(backs, key=lambda b: abs(b - stick / 2.0)) or [p["handle_in_mm"]]
     out = []
-    for back in p["handle_in_mm"]:
+    for back in backs:
         g = c + (outer - back) * u
         if not any(box_hits(f, psi, hu, hv, body) for f in fingers(g, psi, p)):
             out.append((g, psi, z))
@@ -252,7 +264,8 @@ def candidates_stem(o, p, table_z, res=1.0):
     with a disc as wide as stem_max_mm; what the opening removes is narrower
     than that, and its largest piece is the stalk (the blossom end is
     shorter). Along it, distance from the banana body: from where the finger
-    pads clear the body out to stem_tip_mm from the tip, every 2 mm."""
+    pads reach no more than stem_overlap_mm over the body out to stem_tip_mm
+    from the tip, every 2 mm."""
     if o.get("stem_poly") is None:
         return [], (0, 1), "no outline at the stalk height"
     poly = np.asarray(o["stem_poly"], float)
@@ -272,7 +285,8 @@ def candidates_stem(o, p, table_z, res=1.0):
     ys, xs = np.nonzero(labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA])))
     d = cv2.distanceTransform(cv2.bitwise_not(body), cv2.DIST_L2, 5)[ys, xs] * res
     pts = np.stack([xs, ys], 1) * res + lo
-    pad = p["finger_w_mm"] / 2 + p["margin_mm"]            # finger pad half-width along the stalk
+    pad = (p["finger_w_mm"] / 2 + p["margin_mm"]           # finger pad half-width along the stalk,
+           - p.get("stem_overlap_mm", 0.0))               # less what may reach over the neck
     if d.max() < pad + p["stem_tip_mm"]:
         return [], (0, 1), "no stem: the narrow end is %.0f mm long, %.0f needed" % (
             d.max(), pad + p["stem_tip_mm"])
@@ -281,14 +295,17 @@ def candidates_stem(o, p, table_z, res=1.0):
         sel = np.abs(d - at) <= 1.0
         return pts[sel].mean(0) if sel.sum() >= 3 else None
 
+    # as deep as asked (stem_down_mm below the stalk height), but the gripper body
+    # (finger_len_mm above the fingertips) stays margin_mm + 0.5 above the banana's top
+    z = max(table_z + p["stem_z_mm"] - p.get("stem_down_mm", 0.0),
+            o["z_top"] - p["finger_len_mm"] + p["margin_mm"] + 0.5)
     out = []
     for at in np.arange(pad, d.max() - p["stem_tip_mm"] + 1e-9, 2.0):
         c, a, b = centre(at), centre(max(at - 4.0, 1.0)), centre(min(at + 4.0, d.max() - 1.0))
         if c is None or a is None or b is None or np.allclose(a, b):
             continue
         psi = (math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) + 90.0) % 180.0
-        out.append((abs(at - d.max() / 2.0),
-                    (c, psi, table_z + p["stem_z_mm"] - p.get("stem_down_mm", 0.0))))
+        out.append((abs(at - d.max() / 2.0), (c, psi, z)))
     # the middle of the stalk first (operator 2026-12-14: near the body the banana
     # twisted out, at the very end the fingers slipped past it twice)
     out = [cand for _, cand in sorted(out, key=lambda t: t[0])]
@@ -419,8 +436,8 @@ def _self_test():
     mug = {"id": 3, "class": "cup", "x": -200.0, "y": -100.0, "z_top": table + 70,
            "circle": [-200.0, -100.0, 32.0], "poly": poly, "yaw_deg": 0.0}
     g = plan(mug, [], p, table, 0.0)
-    check("mug: on the handle's outer bar, jaws across it",
-          g.get("rule") == "handle" and abs(g["y"] + 100) < 1.0 and 44 <= g["x"] + 200 <= 50
+    check("mug: in the middle of the handle (32..54 mm out: 43), jaws across it",
+          g.get("rule") == "handle" and abs(g["y"] + 100) < 1.0 and 41 <= g["x"] + 200 <= 45
           and abs(wrap(2 * (g["jaw_deg"] - 90)) / 2) < 3, g)
     check("mug: 25 mm below the rim (gripper body above it)",
           abs(g.get("z", 0) - (table + 45)) < 1e-6, g.get("z"))
@@ -452,8 +469,9 @@ def _self_test():
     g = plan(banana, [], p, table, 0.0)
     stalk_end = (np.array([[90.0, 0.004 * 90 ** 2]]) @ rot.T + [-400, -50])[0]
     d = math.hypot(g["x"] - stalk_end[0], g["y"] - stalk_end[1]) if "x" in g else -1
-    check("banana: in the middle of the stalk (12-20 mm from its tip), fingertips 12 mm up",
-          "x" in g and 12 <= d <= 20 and abs(g["z"] - (table + 12)) < 1e-6,
+    check("banana: in the middle of the stalk (12-20 mm from its tip), fingertips 8.5 mm up "
+          "(35 mm banana: the gripper body 3.5 mm above its top)",
+          "x" in g and 12 <= d <= 20 and abs(g["z"] - (table + 8.5)) < 1e-6,
           g if "x" not in g else "%.1f mm from the stalk tip, jaws %.0f deg" % (d, g["jaw_deg"]))
     at = np.linalg.solve(rot, np.array([g.get("x", 0), g.get("y", 0)]) - [-400, -50])[0]
     tangent = math.degrees(0.5 + math.atan(2 * 0.004 * at))

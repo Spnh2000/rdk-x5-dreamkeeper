@@ -1,12 +1,13 @@
 #!/bin/bash
-# Stop the sorter started with ros/sorter.launch.py (camera, segmenter, sorter).
+# Stop the sorter started with ros/sorter.launch.py (camera, segmenter, sorter, arm
+# state, bridge, voice, speaker).
 #
 # Ctrl-C on a foreground `ros2 launch` is enough. This script is for a launch
 # running in the background: SIGINT to `ros2 launch` (it forwards it to the
 # nodes), then SIGINT / SIGTERM / SIGKILL to whatever is left. The segmenter's
 # decode worker exits by itself when its parent is gone.
 launch='^[^ ]*python3? [^ ]*/ros2 launch .*sorter\.launch\.py'
-nodes='^[^ ]*python3? [^ ]*(imx708_cam_node|segmenter_node|sorter_node|fr5_state_node|fr5_bridge_node)\.py'
+nodes='^[^ ]*python3? [^ ]*(imx708_cam_node|segmenter_node|sorter_node|fr5_state_node|fr5_bridge_node|voice_node|speaker_node)\.py'
 
 wait_gone() {  # wait_gone <pattern> <seconds>
     local i

@@ -10,3 +10,4 @@ modules.order
 .tmp_versions/
 *.dtbo
 __pycache__/
+sounds/*.wav

@@ -13,7 +13,9 @@ stack, which is not available in V4L2 mode ("Resize nv12 img fail!"); it
 skips that resize when the image already has the model input size.
 
 Parameters: device (/dev/video8), width (960), height (544),
-topic (/image_raw), yolo_topic ("" = off), yolo_size (640),
+topic (/image_raw), yolo_topic ("" = off), yolo_size (640), auto_wb (true:
+grey-world colour correction of the letterboxed picture, see Nv12Letterbox),
+enhance (false: brightness stretch + colour boost of that picture),
 frame_id (camera), log_fps (true).
 Each topic is only filled and published while it has subscribers.
 """
@@ -165,13 +167,31 @@ class V4L2Nv12Camera:
         os.close(self.fd)
 
 
+WB_SMOOTH = 0.1     # share of the new chroma error taken per frame (~0.4 s at 27 fps)
+WB_MAX = 70.0       # largest chroma shift (of 128)
+ENHANCE_SAT = 1.6   # colour gain with enhance
+
+
 class Nv12Letterbox:
     """Scale an NV12 frame into a size x size NV12 image, aspect ratio kept,
     centred on black (Y=0, U=V=128). All sizes and offsets are even so the
     half-resolution UV plane lines up with the Y plane."""
 
-    def __init__(self, width, height, size):
+    def __init__(self, width, height, size, auto_wb=True, enhance=False):
         scale = min(size / width, size / height)
+        # grey-world colour correction of the letterboxed picture (the board's ISP
+        # balances with a tuning for another sensor: 2026-12-14, under the evening
+        # light, the picture averaged U 93 / V 178 instead of 128 and the model
+        # found nothing): the chroma is shifted so the picture averages neutral,
+        # smoothed (WB_SMOOTH per frame) and capped (WB_MAX); the scene is mostly
+        # the grey aluminium table
+        self.auto_wb, self.wb = auto_wb, np.zeros(2)
+        # enhance: brightness stretched to the full range (1st..99th percentile,
+        # smoothed) and colour x ENHANCE_SAT. 2026-12-14, under a bright lamp the
+        # bananas were nearly as bright as the aluminium table and the model found
+        # nothing; stretched + saturated, it found both again (offline test)
+        self.enhance, self.lohi = enhance, None
+        self.lut = np.arange(256, dtype=np.uint8)
         self.w, self.h = width, height
         self.nw = max(2, int(width * scale) // 2 * 2)
         self.nh = max(2, int(height * scale) // 2 * 2)
@@ -194,8 +214,26 @@ class Nv12Letterbox:
         t, l = self.top, self.left
         self.y_out[t:t + nh, l:l + nw] = cv2.resize(
             y, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        self.uv_out[t // 2:(t + nh) // 2, l // 2:(l + nw) // 2] = cv2.resize(
-            uv, (nw // 2, nh // 2), interpolation=cv2.INTER_LINEAR)
+        pic = self.uv_out[t // 2:(t + nh) // 2, l // 2:(l + nw) // 2]
+        pic[:] = cv2.resize(uv, (nw // 2, nh // 2), interpolation=cv2.INTER_LINEAR)
+        if self.enhance:
+            ypic = self.y_out[t:t + nh, l:l + nw]
+            lo, hi = np.percentile(ypic[::4, ::4], (1, 99))
+            cur = np.array([lo, hi])
+            self.lohi = cur if self.lohi is None else self.lohi + WB_SMOOTH * (cur - self.lohi)
+            lo, hi = self.lohi
+            self.lut = np.clip((np.arange(256) - lo) * 255.0 / max(hi - lo, 32.0),
+                               0, 255).astype(np.uint8)
+            ypic[:] = cv2.LUT(ypic, self.lut)
+        if self.auto_wb:
+            mean = pic[::4, ::4].reshape(-1, 2).mean(0)
+            self.wb += WB_SMOOTH * (np.clip(128.0 - mean, -WB_MAX, WB_MAX) - self.wb)
+            off = np.round(self.wb).astype(np.int16)
+            if off.any() or self.enhance:
+                c = pic.astype(np.int16) + off
+                if self.enhance:
+                    c = (c - 128) * ENHANCE_SAT + 128
+                pic[:] = np.clip(c, 0, 255).astype(np.uint8)
         return self.out
 
 
@@ -224,6 +262,8 @@ class Imx708CamNode(Node):
         self.declare_parameter("topic", "/image_raw")
         self.declare_parameter("yolo_topic", "")
         self.declare_parameter("yolo_size", 640)
+        self.declare_parameter("auto_wb", True)
+        self.declare_parameter("enhance", False)
         self.declare_parameter("frame_id", "camera")
         self.declare_parameter("log_fps", True)
         p = lambda n: self.get_parameter(n).value  # noqa: E731
@@ -237,7 +277,8 @@ class Imx708CamNode(Node):
         self.yolo_pub = self.letterbox = None
         if p("yolo_topic"):
             size = p("yolo_size")
-            self.letterbox = Nv12Letterbox(self.cam.width, self.cam.height, size)
+            self.letterbox = Nv12Letterbox(self.cam.width, self.cam.height, size,
+                                           p("auto_wb"), p("enhance"))
             self.yolo_pub = self.create_publisher(Image, p("yolo_topic"), 5)
             lb = self.letterbox
             self.get_logger().info(
@@ -274,7 +315,10 @@ class Imx708CamNode(Node):
             self.count += 1
             now = time.monotonic()
             if self.log_fps and now - self.t_last >= 5.0:
-                self.get_logger().info("camera %.1f fps" % (self.count / (now - self.t_last)))
+                wb = self.letterbox.wb if self.letterbox and self.letterbox.auto_wb else None
+                self.get_logger().info("camera %.1f fps%s" % (
+                    self.count / (now - self.t_last),
+                    "" if wb is None else ", colour correction U %+.0f V %+.0f" % tuple(wb)))
                 self.count, self.t_last = 0, now
 
     def destroy_node(self):

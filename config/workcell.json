@@ -1,5 +1,5 @@
 {
-  "_doc": "Speeds raised 2026-12-14 (operator: too slow at global 5 %; global speed 30 %): travel 30, lift/bin/approach 20, grasp 10. Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down). Box widened 2026-12-14 (user approved) to cover the bins at y ~-500; bin walls 150 mm above the table (bins stand on the table). Banana: dropped, not tipped (operator 2026-12-14): centred over bin B, turned onto its diagonal, straight down 50 mm, open. Banana carried (lift, to bin, lower) at 10 % (operator 2026-12-14: at 20 % it twisted out when lifted).",
+  "_doc": "Speeds raised 2026-12-14 (operator: too slow at global 5 %; global speed 30 %): travel 30, lift/bin/approach 20, grasp 10. Arm bridge work cell (scripts/pick_plan.py, ros/fr5_bridge_node.py). Base frame, mm; speeds in percent of the FR5's top speed (100 % is about 480 mm/s, the collaborative limit 250 mm/s about 50 %). home and bins: taught with scripts/teach_pose.py (flange pose, pointing down). Box widened 2026-12-14 (user approved) to cover the bins at y ~-500; bin walls 150 mm above the table (bins stand on the table). Banana: dropped, not tipped (operator 2026-12-14): centred over bin B, turned onto its diagonal, straight down 50 mm, open. Banana carried (lift, to bin, lower) at 10 % (operator 2026-12-14: at 20 % it twisted out when lifted). 2026-12-17: robot base and table moved; bins re-taught at y ~485-510, so the box goes to y 600 (was 450); home re-taught (operator's pose, sees the bins: pick_run leaves objects lying in a bin alone); view 2 kept; table height re-measured at 3 points (-5.9, -6.1, -7.9 mm): -5.7 kept.",
   "look_camera_height_mm": 333.0,
   "clearance_mm": 40.0,
   "extra_hang_mm": {
@@ -16,7 +16,7 @@
   "max_speed_pct": 30.0,
   "workspace": {
     "x_mm": [-750.0, -50.0],
-    "y_mm": [-560.0, 450.0],
+    "y_mm": [-560.0, 600.0],
     "flange_z_mm": [120.0, 600.0]
   },
   "min_tip_above_table_mm": 5.0,
@@ -25,44 +25,47 @@
   "bin_yaw_deg": 0.0,
   "bin_margin_mm": 15.0,
   "home": {
-    "flange": [-309.8, -92.8, 358.8, -179.4, 1.2, 44.6],
-    "taught": "2026-12-14"
+    "flange": [-260.2, 203.3, 485.6, 179.5, -1.5, 45.3],
+    "taught": "2026-12-17"
   },
   "gripper": {
-    "_doc": "Jodell gripper number 3 on the controller. 0 % = OPEN (40 mm), 100 % = CLOSED (as on a Robotiq gripper; 2026-12-14). Done flag 3 = at the position, nothing held; 2 = stopped on an object while closing. Banana force 80 % (operator, 2026-12-14: at 30 % it slipped out by the stalk while lifted).",
+    "_doc": "Jodell gripper number 3 on the controller. 0 % = OPEN (40 mm), 100 % = CLOSED (as on a Robotiq gripper; 2026-12-14). Done flag 3 = at the position, nothing held; 2 = stopped on an object while closing. Banana force 80 % (operator, 2026-12-14: at 30 % it slipped out by the stalk while lifted). Cup 30 % (operator 2026-12-15: 50 % was too much). Cases 15 % (operator 2026-12-15: 50 % was too much, then 25 % still too much).",
     "index": 3,
     "open_pct": 0,
     "close_pct": 100,
     "speed_pct": 50,
     "force_pct": {
       "default": 50,
-      "banana": 80
+      "banana": 80,
+      "cup": 30,
+      "rpi_case": 15,
+      "rdkx5_case": 15
     },
     "max_time_ms": 3000,
     "holding_flag": 2
   },
   "bins": {
     "A": {
-      "flange": [-87.4, -509.9, 306.6, -179.3, 1.3, 115.3],
-      "taught": "2026-12-14"
+      "flange": [-107.5, 509.3, 305.4, 180.0, 0.0, 6.5],
+      "taught": "2026-12-17 (taught with work object 19 active; converted to the base frame: x -450, z -5; FR5 model from the joints agrees within 0.1 mm); stored straight down above the fingertips"
     },
     "B": {
-      "flange": [-215.1, -513.5, 319.5, -179.4, 1.3, 103.1],
-      "taught": "2026-12-14"
+      "flange": [-224.6, 484.9, 381.3, 180.0, 0.0, 16.9],
+      "taught": "2026-12-17; stored straight down above the fingertips"
     },
     "C": {
-      "flange": [-329.4, -497.8, 311.2, -179.2, 1.4, 93.1],
-      "taught": "2026-12-14"
+      "flange": [-378.8, 498.3, 326.1, 180.0, 0.0, 7.3],
+      "taught": "2026-12-17"
     },
     "D": {
-      "flange": [-433.1, -498.5, 322.1, -176.7, 3.8, 86.7],
-      "taught": "2026-12-14"
+      "flange": [-504.4, 488.8, 289.5, 180.0, 0.0, 18.1],
+      "taught": "2026-12-17"
     }
   },
   "views": {
     "2": {
-      "flange": [-269.6, -92.8, 358.8, 180.0, -0.0, 44.6],
-      "taught": "2026-12-14"
+      "flange": [-309.8, -92.8, 408.8, 179.4, -1.2, -135.4],
+      "taught": "2026-12-15: home turned 180 deg about the tool axis"
     }
   },
   "placement_mode": {

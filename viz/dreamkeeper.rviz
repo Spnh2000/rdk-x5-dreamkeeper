@@ -1,30 +1,33 @@
 Panels:
   - Class: rviz_common/Displays
+    Help Height: 70
     Name: Displays
     Property Tree Widget:
       Expanded: ~
       Splitter Ratio: 0.5
-    Tree Height: 400
+    Tree Height: 101
   - Class: rviz_common/Views
+    Expanded:
+      - /Current View1
     Name: Views
     Splitter Ratio: 0.5
 Visualization Manager:
   Class: ""
   Displays:
-    - Alpha: 0.4
-      Cell Size: 0.1
+    - Alpha: 0.4000000059604645
+      Cell Size: 0.10000000149011612
       Class: rviz_default_plugins/Grid
       Color: 160; 160; 164
       Enabled: true
       Line Style:
-        Line Width: 0.03
+        Line Width: 0.029999999329447746
         Value: Lines
       Name: Grid (10 cm)
       Normal Cell Count: 0
       Offset:
-        X: -0.4
+        X: -0.4000000059604645
         Y: 0
-        Z: -0.006
+        Z: -0.006000000052154064
       Plane: XY
       Plane Cell Count: 14
       Reference Frame: base_link
@@ -41,6 +44,82 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /robot_description
       Enabled: true
+      Links:
+        All Links Enabled: true
+        Expand Joint Details: false
+        Expand Link Details: false
+        Expand Tree: false
+        Link Tree Style: Links in Alphabetic Order
+        base_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        camera:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        finger_left_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        finger_right_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        flange:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        forearm_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        gripper:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        jaws:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        shoulder_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        tcp:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        upperarm_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wrist1_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wrist2_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wrist3_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+      Mass Properties:
+        Inertia: false
+        Mass: false
       Name: FR5
       TF Prefix: ""
       Update Interval: 0
@@ -55,22 +134,71 @@ Visualization Manager:
           Value: true
         camera:
           Value: true
+        finger_left_link:
+          Value: true
+        finger_right_link:
+          Value: true
         flange:
+          Value: true
+        forearm_link:
+          Value: true
+        gripper:
+          Value: true
+        jaws:
+          Value: true
+        shoulder_link:
           Value: true
         tcp:
           Value: true
-      Marker Scale: 0.15
+        upperarm_link:
+          Value: true
+        wrist1_link:
+          Value: true
+        wrist2_link:
+          Value: true
+        wrist3_link:
+          Value: true
+      Marker Scale: 0.15000000596046448
       Name: TF
       Show Arrows: false
       Show Axes: true
       Show Names: true
+      Tree:
+        base_link:
+          shoulder_link:
+            upperarm_link:
+              forearm_link:
+                wrist1_link:
+                  wrist2_link:
+                    wrist3_link:
+                      flange:
+                        camera:
+                          {}
+                        gripper:
+                          {}
+                        jaws:
+                          finger_left_link:
+                            {}
+                          finger_right_link:
+                            {}
+                        tcp:
+                          {}
       Update Interval: 0
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
       Name: Table, bins, objects, plan
       Namespaces:
-        {}
+        bin_labels: true
+        bins: true
+        camera_view: true
+        grasp: true
+        labels: true
+        objects: true
+        plan: true
+        plan_steps: true
+        table: true
+        workcell: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -113,34 +241,37 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 1.9
+      Distance: 1.899999976158142
       Enable Stereo Rendering:
-        Stereo Eye Separation: 0.06
+        Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: -0.3
-        Y: -0.2
-        Z: 0.1
+        X: -0.30000001192092896
+        Y: -0.20000000298023224
+        Z: 0.10000000149011612
       Focal Shape Fixed Size: true
-      Focal Shape Size: 0.05
+      Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
-      Near Clip Distance: 0.01
-      Pitch: 0.6
+      Near Clip Distance: 0.009999999776482582
+      Pitch: 0.45000016689300537
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
-      Yaw: 0.9
+      Yaw: 2.3450024127960205
     Saved: ~
 Window Geometry:
+  Camera (detections):
+    collapsed: false
   Displays:
     collapsed: false
-  Height: 1000
+  Height: 1136
   Hide Left Dock: false
   Hide Right Dock: true
-  Image:
+  QMainWindow State: 000000ff00000000fd00000001000000000000036900000416fc0200000003fb0000002600430061006d006500720061002000280064006500740065006300740069006f006e00730029010000003d0000020e0000002800fffffffb000000100044006900730070006c0061007900730100000251000000e8000000c900fffffffb0000000a00560069006500770073010000033f00000114000000a400ffffff000003cb0000041600000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  Views:
     collapsed: false
-  Width: 1600
-  X: 60
-  Y: 40
+  Width: 1850
+  X: 70
+  Y: 27

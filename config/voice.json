@@ -3,7 +3,6 @@
   "words": {
     "start": {"cmd": "start"},
     "stop": {"cmd": "stop"},
-    "pause": {"cmd": "stop"},
     "banana": {"cmd": "sort", "classes": ["banana"]},
     "bananas": {"cmd": "sort", "classes": ["banana"]},
     "case": {"cmd": "sort", "classes": ["rpi_case", "rdkx5_case"]},

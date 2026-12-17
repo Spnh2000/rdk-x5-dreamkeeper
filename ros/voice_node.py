@@ -20,6 +20,11 @@ with a low confidence). The same command again within
 repeat_ignore_s is ignored. Nothing here moves the arm: scripts/pick_run.py
 --voice acts on the commands.
 
+While the robot's own speaker talks (/speaker/talking from ros/speaker_node.py,
+at most max_talk_s 20 s, in case the speaker node dies mid-sentence), every
+command but "stop" is ignored: the microphone hears the speaker too, and
+"Okay. Sorting the cups." must not become a command.
+
 Parameters: config (../config/voice.json), mic (plughw:CARD=Device,DEV=0),
 model (~/models/vosk-model-small-en-us-0.15), min_conf (0.8),
 engine ("vosk", or "topic": take text from asr_topic, e.g. SenseVoice's).
@@ -34,7 +39,8 @@ import time
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import Bool, String
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RATE = 16000
@@ -87,6 +93,10 @@ class Voice(Node):
         self.proc = None
         self.pub = self.create_publisher(String, "/voice/command", 10)
         self.heard = self.create_publisher(String, "/voice/heard", 10)
+        self.talking_since = None          # the robot's speaker is talking (monotonic s)
+        self.create_subscription(
+            Bool, "/speaker/talking", self.on_talking,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.get_logger().info("listening for: %s" % ", ".join(sorted(self.words)))
         if self.get_parameter("engine").value == "topic":
             self.create_subscription(String, self.get_parameter("asr_topic").value,
@@ -144,12 +154,22 @@ class Voice(Node):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
 
+    def on_talking(self, msg):
+        self.talking_since = time.monotonic() if msg.data else None
+
+    def speaker_talking(self, max_talk_s=20.0):
+        t = self.talking_since
+        return t is not None and time.monotonic() - t < max_talk_s
+
     # ---- text -> command ----
     def on_text(self, text):
         hit = parse(text, self.words)
         if hit is None:
             return
         word, c = hit
+        if c["cmd"] != "stop" and self.speaker_talking():
+            self.get_logger().info("ignored %r: the robot's own speaker is talking" % text)
+            return
         cmd = {"cmd": c["cmd"], "classes": c.get("classes") or (
             self.cfg["all_classes"] if c["cmd"] == "start" else []), "word": word, "text": text}
         key = (cmd["cmd"], tuple(cmd["classes"]))

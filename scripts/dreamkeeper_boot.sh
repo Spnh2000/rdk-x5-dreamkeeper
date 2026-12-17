@@ -4,7 +4,10 @@
 #      every boot)
 #   2. the USB microphone's capture volume
 #   3. the pipeline with speech: camera, segmenter, sorter, arm state, bridge,
-#      voice node (Vosk, command words only; ros/sorter.launch.py voice:=true)
+#      voice node (Vosk, command words only; ros/sorter.launch.py voice:=true),
+#      speaker node (Bluetooth speaker, speaker:=true; the voice node ignores all
+#      but "stop" while it talks). A pipeline already running is kept as it is:
+#      stop it first (scripts/stop_sorter.sh) if it was started without these.
 #   4. scripts/pick_run.py --voice --move --activate-gripper: activates the gripper
 #      (inactive after every power-on: the fingers open and close once), then
 #      waits for "start", "stop" or a class word (config/voice.json); restarted
@@ -50,7 +53,7 @@ set +u
 source /opt/tros/humble/setup.bash
 set -u
 if ! pgrep -f '^[^ ]*python3? [^ ]*/ros2 launch .*sorter\.launch\.py' >/dev/null; then
-    nohup setsid ros2 launch "$REPO/ros/sorter.launch.py" voice:=true \
+    nohup setsid ros2 launch "$REPO/ros/sorter.launch.py" voice:=true speaker:=true \
         > "$HOME/sorter_boot.log" 2>&1 < /dev/null &
     echo "pipeline started"
 fi

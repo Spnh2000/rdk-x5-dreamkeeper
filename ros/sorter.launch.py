@@ -17,6 +17,9 @@
 #              -> /sorter/objects, /sorter/status (JSON)
 #   voice      (voice:=true): USB microphone -> Vosk, command words only (CPU, offline)
 #              -> /voice/command
+#   speaker    (speaker:=true): /pick_run/event, /fr5/state -> speech clips on the
+#              Bluetooth speaker; /speaker/talking (the voice node ignores all but
+#              "stop" while it is true)
 #   fr5_bridge (DRY RUN, bridge:=true) -> /fr5_bridge/plan (JSON): pick-and-place steps for the
 #              next object, checked (work cell, heights, speeds; IK with the controller)
 # A dry run: no node here sends anything to the arm; fr5_state only reads it, fr5_bridge only
@@ -69,6 +72,12 @@ def generate_launch_description():
                               "config/voice.json -> /voice/command"),
         DeclareLaunchArgument("mic", default_value="plughw:CARD=Device,DEV=0",
                               description="ALSA capture device of the microphone"),
+        DeclareLaunchArgument("speaker", default_value="false",
+                              description="the robot's voice: Bluetooth speaker (paired and "
+                              "trusted), clips from sounds/ (scripts/make_speech.py)"),
+        DeclareLaunchArgument("speaker_mac", default_value="70:99:1C:9E:48:71"),
+        DeclareLaunchArgument("speaker_volume", default_value="35",
+                              description="speaker volume in percent, set at every connect"),
 
         _node("imx708_cam_node.py", ("width", arg("width")), ("height", arg("height")),
               ("topic", "/image_raw"), ("yolo_topic", "/image_yolo"), ("yolo_size", "640"),
@@ -83,4 +92,6 @@ def generate_launch_description():
         _node("fr5_bridge_node.py", condition=IfCondition(arg("bridge"))),
         _node("voice_node.py", ("mic", arg("mic")), condition=IfCondition(arg("voice")),
               respawn=True),
+        _node("speaker_node.py", ("mac", arg("speaker_mac")), ("volume_pct", arg("speaker_volume")),
+              condition=IfCondition(arg("speaker")), respawn=True),
     ])

@@ -52,6 +52,10 @@ HEIGHT_WAIT_S = 3.0     # at a new rest, wait this long for a measured height
 SIDE_OFFSETS = (0.0, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0, None)  # None: none
 TILT_OFFSETS = (0.0, 30.0, -30.0, 60.0, -60.0)
 LOOK_TURNS = (0.0, 180.0, 90.0, -90.0)
+# the object's turn at a square bin (flat, diagonal, drop): 180 keeps it as it was
+# placed, 90 puts a diagonal onto the other diagonal (2026-12-15: a banana's
+# 180-190 deg wrist turn to bin B had no IK either way round)
+BIN_TURNS = (0.0, 180.0, 90.0, -90.0)
 
 
 class ReadOnlyController:
@@ -194,6 +198,7 @@ class Bridge(Node):
         self.load_cell()
 
         self.ctl, self.limits, self.ik_ok = None, None, None
+        self.ik_key = None     # (tool, work object) the IK self-check was made with
         ip = os.environ.get("FR5_IP")
         if self.get_parameter("ik").value and ip:
             self.ctl = ReadOnlyController(ip)
@@ -229,9 +234,16 @@ class Bridge(Node):
 
     # --- controller (read-only) -------------------------------------------
     def controller_ready(self):
-        """Joint limits, gripper configuration and the FK check, once."""
+        """Joint limits, gripper configuration and the FK check, once per active tool
+        and work object."""
         if self.ctl is None:
             return False
+        # check again when the pendant's active tool or work object changes (2026-12-17:
+        # started with tool 19 / work object 19, then switched to 1 / 1, and the bridge
+        # kept "no IK check" until restarted)
+        key = ((self.arm or {}).get("tool"), (self.arm or {}).get("wobj"))
+        if key != self.ik_key:
+            self.ik_ok, self.ik_key = None, key
         if self.ik_ok is not None:
             return self.ik_ok
         log = self.get_logger()
@@ -360,19 +372,21 @@ class Bridge(Node):
           above .. lift              the other wrist turn of the same grasp (the
                                      grasp planner's rz_alt: the jaws are symmetric,
                                      and it checked the camera stays clear)
-          to bin, lower, up, home    the object turned 180 deg at the bin (flat or
-                                     on the diagonal: either way fits; for "home" it
-                                     leaves the wrist nearer the home pose's turn);
+          to bin, lower, up, home    the object turned 180, 90, -90 deg at the bin
+                                     (BIN_TURNS; flat or on a diagonal of the square
+                                     bin: each fits; for "home" it may leave the wrist
+                                     nearer the home pose's turn);
                                      also when a check (work-cell box) fails there;
                                      still refused: the other wrist turn for the
                                      whole pick (and the bin turn again)
           tilt / untilt              the hanging end's direction (TILT_OFFSETS)
         Returns (steps, info, checks ok, IK ok, variants tried)."""
         ready = self.controller_ready()
-        side_i = tilt_i = look_i = 0
-        grasp, bin_turn, flipped = g, 0.0, False
+        side_i = tilt_i = look_i = bin_i = 0
+        grasp, flipped = g, False
         tried = []
-        for _ in range(24):
+        for _ in range(32):
+            bin_turn = BIN_TURNS[bin_i]
             v = {"side": SIDE_OFFSETS[side_i], "tilt": TILT_OFFSETS[tilt_i],
                  "look_turn": LOOK_TURNS[look_i], "rz": grasp["rz_deg"], "bin_turn": bin_turn}
             tried.append(v)
@@ -385,9 +399,10 @@ class Bridge(Node):
             # bin near the work-cell box's edge, puts the fingertips outside the box):
             # the object turned 180 deg there first
             bad_check = next((s_["step"] for s_ in steps if s_.get("problems")), "")
-            if not ok and bad_check in ("to bin", "lower", "up") and not bin_turn and \
+            if not ok and bad_check in ("to bin", "lower", "up") and \
+                    bin_i + 1 < len(BIN_TURNS) and \
                     (info.get("placement") or {}).get("mode") in ("flat", "diagonal", "drop"):
-                bin_turn = 180.0
+                bin_i += 1
                 continue
             if not ready:
                 return steps, info, ok, None, tried
@@ -407,9 +422,9 @@ class Bridge(Node):
                 grasp = dict(grasp, rz_deg=rz2, rz_alt=grasp["rz_deg"],
                              flange=grasp["flange"][:5] + [rz2] if grasp.get("flange") else None)
                 flipped, side_i, look_i = True, 0, 0
-            elif bad in ("to bin", "lower", "up", "home") and not bin_turn and \
+            elif bad in ("to bin", "lower", "up", "home") and bin_i + 1 < len(BIN_TURNS) and \
                     (info.get("placement") or {}).get("mode") in ("flat", "diagonal", "drop"):
-                bin_turn = 180.0
+                bin_i += 1
             elif bad in ("to bin", "lower", "up", "home") and not flipped and \
                     grasp.get("rz_alt") is not None:
                 # still refused with the object turned at the bin: the other wrist turn
@@ -417,7 +432,7 @@ class Bridge(Node):
                 rz2 = grasp["rz_alt"]
                 grasp = dict(grasp, rz_deg=rz2, rz_alt=grasp["rz_deg"],
                              flange=grasp["flange"][:5] + [rz2] if grasp.get("flange") else None)
-                flipped, side_i, look_i, bin_turn = True, 0, 0, 0.0
+                flipped, side_i, look_i, bin_i = True, 0, 0, 0
             elif bad.startswith(("tilt", "untilt")) and tilt_i + 1 < len(TILT_OFFSETS):
                 tilt_i += 1
             else:
