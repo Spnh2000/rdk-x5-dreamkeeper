@@ -1,0 +1,174 @@
+# BPU evidence for sorter_v3 (YOLOv8n-seg, 5 classes) on the RDK X5
+# measured 2026-12-17 on the board (its clock is not set: it has no internet, so tool time stamps say 2000-01-01)
+# board: RDK OS 3.5.0, kernel 6.1.83; hobot-dnn 3.0.4-20260409110123; model file sorter_v3.bin, 4211277 bytes
+
+$ hrt_model_exec model_info --model_file sorter_v3.bin
+hrt_model_exec model_info --model_file sorter_v3.bin
+I0000 00:00:00.000000 24033 vlog_is_on.cc:197] RAW: Set VLOG level for "*" to 3
+[BPU_PLAT]BPU Platform Version(1.3.6)! soc info(x5)
+[HBRT] set log level as 0. version = 3.15.55.0
+[DNN] Runtime version = 1.24.5_(3.15.55 HBRT)
+[A][DNN][packed_model.cpp:247][Model](2000-01-01,09:54:42.911.795) [HorizonRT] The model builder version = 1.24.3
+Load model to DDR cost 202.879ms.
+This model file has 1 model:
+[sorter_v3_pad8_bayese_640x640_nv12]	
+---------------------------------------------------------------------
+[model name]: sorter_v3_pad8_bayese_640x640_nv12
+input[0]: 
+name: images
+input source: HB_DNN_INPUT_FROM_PYRAMID
+valid shape: (1,3,640,640,)
+aligned shape: (1,3,640,640,)
+aligned byte size: 614400
+tensor type: HB_DNN_IMG_TYPE_NV12
+tensor layout: HB_DNN_LAYOUT_NCHW
+quanti type: NONE
+stride: (0,0,0,0,)
+output[0]: 
+name: output0
+valid shape: (1,80,80,8,)
+aligned shape: (1,80,80,8,)
+aligned byte size: 204800
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (204800,2560,32,4,)
+quantizeAxis: 3
+output[1]: 
+name: output1
+valid shape: (1,80,80,64,)
+aligned shape: (1,80,80,64,)
+aligned byte size: 1638400
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (1638400,20480,256,4,)
+quantizeAxis: 3
+output[2]: 
+name: 360
+valid shape: (1,80,80,32,)
+aligned shape: (1,80,80,32,)
+aligned byte size: 819200
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (819200,10240,128,4,)
+quantizeAxis: 3
+output[3]: 
+name: 368
+valid shape: (1,40,40,8,)
+aligned shape: (1,40,40,8,)
+aligned byte size: 51200
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (51200,1280,32,4,)
+quantizeAxis: 3
+output[4]: 
+name: 376
+valid shape: (1,40,40,64,)
+aligned shape: (1,40,40,64,)
+aligned byte size: 409600
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (409600,10240,256,4,)
+quantizeAxis: 3
+output[5]: 
+name: 384
+valid shape: (1,40,40,32,)
+aligned shape: (1,40,40,32,)
+aligned byte size: 204800
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (204800,5120,128,4,)
+quantizeAxis: 3
+output[6]: 
+name: 392
+valid shape: (1,20,20,8,)
+aligned shape: (1,20,20,8,)
+aligned byte size: 12800
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (12800,640,32,4,)
+quantizeAxis: 3
+output[7]: 
+name: 400
+valid shape: (1,20,20,64,)
+aligned shape: (1,20,20,64,)
+aligned byte size: 102400
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (102400,5120,256,4,)
+quantizeAxis: 3
+output[8]: 
+name: 408
+valid shape: (1,20,20,32,)
+aligned shape: (1,20,20,32,)
+aligned byte size: 51200
+tensor type: HB_DNN_TENSOR_TYPE_S32
+tensor layout: HB_DNN_LAYOUT_NHWC
+quanti type: SCALE
+stride: (51200,2560,128,4,)
+quantizeAxis: 3
+output[9]: 
+name: 419
+valid shape: (1,160,160,32,)
+aligned shape: (1,160,160,32,)
+aligned byte size: 1638400
+tensor type: HB_DNN_TENSOR_TYPE_S16
+tensor layout: HB_DNN_LAYOUT_NCHW
+quanti type: SCALE
+stride: (1638400,10240,64,2,)
+---------------------------------------------------------------------
+
+$ hrt_model_exec perf --model_file sorter_v3.bin --thread_num 1 --frame_count 1000   (in the background)
+$ hrut_somstatus   (2 s after the start, while perf runs)
+=====================1=====================
+temperature-->
+	DDR      : 46.3 (C)
+	BPU      : 47.2 (C)
+	CPU      : 44.3 (C)
+cpu frequency-->
+	      min(M)	cur(M)	max(M)
+	cpu0: 300	1200	1500
+	cpu1: 300	1200	1500
+	cpu2: 300	600	1500
+	cpu3: 300	1200	1500
+	cpu4: 300	1200	1500
+	cpu5: 300	1200	1500
+	cpu6: 300	1200	1500
+	cpu7: 300	1200	1500
+bpu status information---->
+	      min(M)	cur(M)	max(M)	ratio
+	bpu0: 500	1000	1000	75
+ddr frequency information---->
+	      min(M)	cur(M)	max(M)
+	ddr:  266	4266	4266
+GPU gc8000 frequency information---->
+	      min(M)	cur(M)	max(M)
+	gc8000:  200	1000	1000
+
+hrt_model_exec perf --model_file sorter_v3.bin --thread_num 1 --frame_count 1000
+I0000 00:00:00.000000 24053 vlog_is_on.cc:197] RAW: Set VLOG level for "*" to 3
+[BPU_PLAT]BPU Platform Version(1.3.6)! soc info(x5)
+[HBRT] set log level as 0. version = 3.15.55.0
+[DNN] Runtime version = 1.24.5_(3.15.55 HBRT)
+[A][DNN][packed_model.cpp:247][Model](2000-01-01,09:54:44.70.702) [HorizonRT] The model builder version = 1.24.3
+Load model to DDR cost 164.262ms.
+Frame count: 200,  Thread Average: 6.082000 ms,  thread max latency: 6.344000 ms,  thread min latency: 5.209000 ms,  FPS: 163.859619
+Frame count: 400,  Thread Average: 6.003860 ms,  thread max latency: 6.344000 ms,  thread min latency: 5.209000 ms,  FPS: 165.982407
+Frame count: 600,  Thread Average: 6.028071 ms,  thread max latency: 6.344000 ms,  thread min latency: 5.207000 ms,  FPS: 165.334991
+Frame count: 800,  Thread Average: 6.037779 ms,  thread max latency: 6.344000 ms,  thread min latency: 5.188000 ms,  FPS: 165.080688
+Frame count: 1000,  Thread Average: 6.032901 ms,  thread max latency: 6.344000 ms,  thread min latency: 5.188000 ms,  FPS: 165.226685
+Running condition:
+  Thread number is: 1
+  Frame count   is: 1000
+  Program run time: 6052.832000 ms
+Perf result:
+  Frame totally latency is: 6032.901367 ms
+  Average    latency    is: 6.032901 ms
+  Frame      rate       is: 165.211921 FPS

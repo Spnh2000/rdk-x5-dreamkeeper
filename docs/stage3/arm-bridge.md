@@ -47,7 +47,7 @@ The steps come from `scripts/pick_plan.py`; the flange points straight down
 | open | gripper open (0 %) | |
 | above | fingertips over the grasp point, at travel height, wrist at the grasp's rz | 20 % |
 | down | straight down to the grasp point | 5 % |
-| close | gripper close (100 %), force 50 % (banana 30 %) | |
+| close | gripper close (100 %), force per class from `config/workcell.json` (default 50 %, banana 80 %, cup 30 %, cases 15 %) | |
 | lift | straight up until the carried object clears the others and the bin walls | 10 % |
 | to bin | level to the bin | 20 % |
 | lower | straight down to the taught release pose | 10 % |
@@ -108,8 +108,9 @@ IK refuses, and with the other turn it cannot be tipped in body-down.
 Every step has to pass:
 
 - **Work cell** (`config/workcell.json`): flange inside the box
-  x -750..-50, y -560..450, z 120..600 mm (widened on 2026-12-14, with the
-  operator's approval, to cover the bins). The fingertips stay at least
+  x -750..-50, y -560..600, z 120..600 mm (widened on 2026-12-14, with the
+  operator's approval, to cover the bins; y up to 600 since 2026-12-17, when
+  the bins moved to the other side of the table). The fingertips stay at least
   5 mm above the table, and no step is faster than 30 %.
 - **Heights**: every sideways move at travel or carry height (see above).
 - **Bins**: the object's bin is taught and the bin wall height is set.
@@ -148,6 +149,14 @@ flange pointing down; the script only reads):
 python3 scripts/teach_pose.py bin_A --date 2026-12-14
 python3 scripts/teach_pose.py --show home
 ```
+
+Taught again on 2026-12-17, after the robot base and the table were moved
+(the poses now: `config/workcell.json`). Since then `teach_pose.py`:
+
+- refuses to save while a work object with an offset is active (the
+  controller reports poses in its frame);
+- stores a bin pose straight down above the fingertips, so a few degrees of
+  tilt while jogging do not matter (up to 15°).
 
 The board has no clock sync (its clock says 2000), so the date is given by
 hand.
