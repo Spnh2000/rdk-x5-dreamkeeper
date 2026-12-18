@@ -21,7 +21,7 @@ needed for the RViz view.
 | Raspberry Pi case, RDK X5 case | C |
 | ruler | D |
 
-**Demo video:** _link follows_
+**Demo video:** https://youtu.be/NpMjv79d2dc
 
 ## Measured
 
