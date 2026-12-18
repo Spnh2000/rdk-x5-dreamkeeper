@@ -23,6 +23,12 @@ needed for the RViz view.
 
 **Demo video:** https://youtu.be/NpMjv79d2dc
 
+![The arm sorting the desk (left), the camera view with the detected objects and RViz with the robot and the planned grasp (right)](docs/stage3/demo.gif)
+
+*Left: the FR5 sorting the desk. Middle: the wrist camera with the objects
+the BPU model found. Right: RViz with the arm, the objects and the planned
+pick.*
+
 ## Measured
 
 | What | Result |
